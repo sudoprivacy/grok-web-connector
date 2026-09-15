@@ -4,7 +4,7 @@ requires-python = ">=3.10"
 
 [[package]]
 name = "ai-dev-browser"
-version = "0.15.0"
+version = "0.38.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "deprecated" },
@@ -12,9 +12,9 @@ dependencies = [
     { name = "websocket-client" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/55/88/01ae0370dd10973fe377a7a37014636e85ebe9d7a3a157cced41fb648ac4/ai_dev_browser-0.15.0.tar.gz", hash = "sha256:21ed87bf94c07a77f7b267cc4110b3e3f5c1e08198e92c21fa56504afa2d9528", size = 490765, upload-time = "2026-08-07T11:40:05.774Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6b/b0/7e4f9091e77f52858bbafcbedbf1938a9cb7dac1b00be2c8211d0367ea31/ai_dev_browser-0.38.1.tar.gz", hash = "sha256:8cdc401aebab4c61a254c569e07ef99f397d841240792913988a4f47695cccde", size = 600013, upload-time = "2026-09-12T16:22:26.464Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/80/3b/8886373ddd1cee57d3ce9a59f0d34961a7fb546b421829fe8363f979a307/ai_dev_browser-0.15.0-py3-none-any.whl", hash = "sha256:226b94870561ef39fc9649362411aefc121c0bf35f202344d2e7f36372da28b4", size = 456453, upload-time = "2026-08-07T11:40:03.989Z" },
+    { url = "https://files.pythonhosted.org/packages/75/0c/0e96e39886b48b4c7ba2393ab93937e445d2a533b3a90d98649d8f385d3f/ai_dev_browser-0.38.1-py3-none-any.whl", hash = "sha256:d12f898c652f32cfb2bb59a3ceb80bf62c960c9b7cd267cf43ecdea10a58c955", size = 527511, upload-time = "2026-09-12T16:22:24.644Z" },
 ]
 
 [[package]]
