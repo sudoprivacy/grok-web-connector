@@ -53,6 +53,21 @@ async with get_client() as client:
     await client.edit_image({"post_id": pid, "edit_prompt": "add wings"})
 ```
 
+## Uploaded-source moderation (hard stop)
+
+Grok routes some sources through stricter "uploaded photo" moderation — even when nothing was uploaded. The verdict is on the post itself, so filter **before** a batch and branch on the classified status after:
+
+```python
+posts = await client.list_posts(limit=200)
+sources = [p for p in posts if not p.is_root_user_uploaded]  # skip strict-path sources
+
+result = await client.animate({"frame": f"post:{sources[0].id}", "prompt": "slow zoom"})
+if result.moderation_kind == "uploaded_source":
+    ...  # hard stop: retrying this source won't help
+elif result.moderation_kind == "standard":
+    ...  # ordinary (noisy) moderation: a retry can pass
+```
+
 ## Auth
 
 Automatic. First run opens browser for login, cookies saved to `~/.grok-config.json`. Subsequent runs reuse cookies.

@@ -1,7 +1,7 @@
 """Data models for Grok Web Connector."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
@@ -14,6 +14,44 @@ MODE_IMG2VID = "img2vid"
 MODE_TXT2VID = "txt2vid"
 MODE_UPLOAD2VID = "upload2vid"
 MODE_UNKNOWN = "unknown"
+
+# =============================================================================
+# Uploaded-source moderation path (2026-09)
+# =============================================================================
+
+ModerationKind = Literal["standard", "uploaded_source"]
+
+
+def classify_video_moderation(
+    moderated: bool, is_root_user_uploaded: bool | None
+) -> ModerationKind | None:
+    """Classify a video generation's moderation — the ONE rule behind
+    ``VideoGenerationResult.moderation_kind`` and
+    ``VideoExtendResult.moderation_kind``.
+
+    * not moderated                               → None
+    * moderated + source on the uploaded-photo path → ``"uploaded_source"``
+      (Grok's stricter safeguards — a HARD STOP, retrying the source won't help)
+    * moderated otherwise                         → ``"standard"`` (noisy, many
+      false positives — a retry or a reworded prompt can pass)
+    """
+    if not moderated:
+        return None
+    return "uploaded_source" if is_root_user_uploaded else "standard"
+
+
+_ROOT_USER_UPLOADED_POST_DOC = (
+    "Grok's PRE-FLIGHT uploaded-source verdict for THIS post (isRootUserUploaded "
+    "on /rest/media/post/list and /get — no generation needed). True → a video "
+    "generated FROM this post goes through Grok's STRICTER uploaded-photo "
+    "moderation ('Generations from uploaded photos have extra safeguards'); if "
+    "it is moderated the result reports moderation_kind='uploaded_source', a "
+    "hard stop. Filter a batch up front: "
+    "[p for p in posts if not p.is_root_user_uploaded]. It is Grok's own "
+    "verdict: set even when nothing was uploaded, and PER POST (a video can be "
+    "flagged while its source image isn't) — check the post you generate FROM. "
+    "None only if Grok omitted the field."
+)
 
 
 class ChildPost(BaseModel):
@@ -55,6 +93,7 @@ class ChildPost(BaseModel):
     )
     model_name: str | None = Field(None, description="Model used (e.g., imagine_h_1)")
     mode: str | None = Field(None, description="Generation mode: 'custom', 'normal', etc.")
+    is_root_user_uploaded: bool | None = Field(None, description=_ROOT_USER_UPLOADED_POST_DOC)
 
     @computed_field
     @property
@@ -110,6 +149,7 @@ class PostSummary(BaseModel):
     media_type: str | None = Field(
         None, description="MEDIA_POST_TYPE_IMAGE or MEDIA_POST_TYPE_VIDEO"
     )
+    is_root_user_uploaded: bool | None = Field(None, description=_ROOT_USER_UPLOADED_POST_DOC)
 
     # Raw data for debugging
     raw_data: dict[str, Any] | None = Field(None, description="Raw API response for this post")
@@ -191,6 +231,8 @@ class PostDetails(BaseModel):
     # Original post ID (None for root posts)
     original_post_id: str | None = Field(None, description="Parent post ID (None if root)")
 
+    is_root_user_uploaded: bool | None = Field(None, description=_ROOT_USER_UPLOADED_POST_DOC)
+
     # Raw data for debugging
     raw_data: dict[str, Any] | None = Field(None, description="Raw API response")
 
@@ -257,6 +299,7 @@ class PostDetails(BaseModel):
             created_at=self.created_at,
             resolution=self.resolution,
             model_name=self.model_name,
+            is_root_user_uploaded=self.is_root_user_uploaded,
         )
         return [root_as_child] + self.image_children
 
@@ -558,24 +601,23 @@ class VideoGenerationResult(BaseModel):
             "verify_final=True to create_video() or call "
             "client.check_video_moderated(video_id) afterwards. Also NOTE: "
             "Grok raises this field NOISILY (many false positives); a bare "
-            "moderated=True is a weak signal. See is_root_user_uploaded for "
-            "the reliable hard-stop case."
+            "moderated=True is a weak signal. Branch on moderation_kind, which "
+            "separates the reliable hard-stop case."
         ),
     )
     is_root_user_uploaded: bool = Field(
         False,
         description=(
             "True when Grok classifies the ROOT of this video's chain as a "
-            "user-uploaded source. That puts EVERY generation off this source "
-            "on a STRICTER 'uploaded-photo' moderation path (UI banner: "
-            "'Generations from uploaded photos have extra safeguards to "
-            "prevent inappropriate content'). Combined with moderated=True "
-            "this is a RELIABLE, SOURCE-scoped HARD STOP: unlike a bare "
-            "moderated=True (noisy, many false positives), retrying the same "
-            "source won't help — the whole chain is on the strict path. Grok "
-            "sometimes sets this even when you uploaded NOTHING (it can "
-            "misclassify an in-Grok root as uploaded); the strict-moderation "
-            "behavior applies regardless. Sourced from "
+            "user-uploaded source → generations off it go through Grok's "
+            "STRICTER 'uploaded-photo' moderation (UI banner: 'Generations from "
+            "uploaded photos have extra safeguards to prevent inappropriate "
+            "content'). Don't combine it with `moderated` yourself — branch on "
+            "moderation_kind ('uploaded_source' = hard stop). The same verdict "
+            "is available BEFORE generating as PostSummary/PostDetails."
+            "is_root_user_uploaded. Grok sets it even when you uploaded NOTHING "
+            "(it misclassifies in-Grok roots); the strict behavior applies "
+            "regardless. Sourced from "
             "streamingVideoGenerationResponse.isRootUserUploaded."
         ),
     )
@@ -648,6 +690,23 @@ class VideoGenerationResult(BaseModel):
         """Web URL for the parent post (video will appear there)."""
         return f"https://grok.com/imagine/post/{self.parent_post_id}"
 
+    @computed_field
+    @property
+    def moderation_kind(self) -> ModerationKind | None:
+        """Branch on THIS instead of combining ``moderated`` + ``is_root_user_uploaded``.
+
+        * ``None`` — not moderated.
+        * ``"uploaded_source"`` — moderated on Grok's STRICTER uploaded-photo
+          path: a reliable HARD STOP for this source — retrying it won't help,
+          pick another source. Pre-flight the same verdict with
+          ``PostSummary`` / ``PostDetails.is_root_user_uploaded``.
+        * ``"standard"`` — ordinary moderation (noisy, many false positives):
+          a retry or a reworded prompt can pass.
+
+        Tracks ``moderated`` as updated by ``verify_final``.
+        """
+        return classify_video_moderation(self.moderated, self.is_root_user_uploaded)
+
     @property
     def is_complete(self) -> bool:
         """True iff Grok reported progress=100 before we returned.
@@ -715,9 +774,9 @@ class VideoExtendResult(BaseModel):
         description=(
             "True when Grok classifies the ROOT of this chain as a "
             "user-uploaded source → the STRICTER 'uploaded-photo' mod path. "
-            "Combined with moderated=True this is a reliable, source-scoped "
-            "HARD STOP (retrying the same source won't help). Grok may set "
-            "it even with no real upload. See VideoGenerationResult."
+            "Branch on moderation_kind rather than combining this with "
+            "moderated. Grok may set it even with no real upload. See "
+            "VideoGenerationResult."
         ),
     )
     progress: int = Field(100, description="Generation progress (100 = complete)")
@@ -788,6 +847,18 @@ class VideoExtendResult(BaseModel):
     def web_url(self) -> str:
         """Web URL for the extended video's parent post."""
         return f"https://grok.com/imagine/post/{self.source_video_id}"
+
+    @computed_field
+    @property
+    def moderation_kind(self) -> ModerationKind | None:
+        """Branch on THIS instead of combining ``moderated`` + ``is_root_user_uploaded``.
+
+        ``None`` (not moderated) / ``"uploaded_source"`` (hard stop — the
+        chain is on Grok's stricter uploaded-photo path, retrying won't help) /
+        ``"standard"`` (noisy, retryable). See
+        :attr:`VideoGenerationResult.moderation_kind`.
+        """
+        return classify_video_moderation(self.moderated, self.is_root_user_uploaded)
 
     @property
     def is_complete(self) -> bool:

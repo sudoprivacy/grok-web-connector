@@ -72,6 +72,19 @@ def classify_mod_layer(
     return "vision_output"
 
 
+def root_user_uploaded(data: Any) -> bool | None:
+    """Read Grok's ``isRootUserUploaded`` — the ONE reader for the
+    uploaded-source signal.
+
+    Shared by the video-stream parser (post-hoc result) and post/list +
+    post/get parsing (pre-flight metadata), so the two verdicts can't drift.
+    Grok emits it on posts, their images[]/videos[] entries, and
+    streamingVideoGenerationResponse. Returns None when absent / non-bool.
+    """
+    value = data.get("isRootUserUploaded") if isinstance(data, dict) else None
+    return value if isinstance(value, bool) else None
+
+
 # =============================================================================
 # API Endpoint Constants
 # =============================================================================
@@ -393,7 +406,7 @@ def parse_video_ndjson_response(
         source_post_id=parent_post_id,
         parent_post_id=video_result.get("parentPostId", parent_post_id),
         moderated=video_result.get("moderated", False),
-        is_root_user_uploaded=video_result.get("isRootUserUploaded", False),
+        is_root_user_uploaded=bool(root_user_uploaded(video_result)),
         progress=video_result.get("progress", 0),
         mode=video_result.get("mode", "normal"),
         model_name=video_result.get("modelName"),
@@ -474,6 +487,7 @@ class ResponseParser:
             video_count=video_count,
             created_at=self._parse_timestamp(data.get("createTime")),
             media_type=data.get("mediaType"),
+            is_root_user_uploaded=root_user_uploaded(data),
             raw_data=data if include_raw_data else None,
         )
 
@@ -533,6 +547,7 @@ class ResponseParser:
                 duration=entry.get("videoDuration") or entry.get("duration"),
                 model_name=entry.get("modelName"),
                 mode=entry.get("mode"),
+                is_root_user_uploaded=root_user_uploaded(entry),
             )
 
         children: list[ChildPost] = []
@@ -575,6 +590,7 @@ class ResponseParser:
             model_name=data.get("modelName"),
             children=children,
             original_post_id=data.get("originalPostId"),
+            is_root_user_uploaded=root_user_uploaded(data),
             raw_data=raw_data,
         )
 

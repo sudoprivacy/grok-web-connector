@@ -285,6 +285,84 @@
       ]
     },
     {
+      "name": "uploaded_source_preflight_filter",
+      "title": "Filter an img2vid batch on Grok's uploaded-source verdict before generating",
+      "workflow": "list_posts(200, extension transport) -> pick flagged + unflagged -> get_post_details agrees (post + children)",
+      "user_problem": "Grok routes some sources through stricter 'uploaded photo' moderation (even when nothing was uploaded). User wants to drop those sources BEFORE spending generations on them.",
+      "skip_reason": "Requires the extension bridge + a real Chrome logged into Grok with >=100 favorites (a >1 MiB list page).",
+      "fixtures": ["extension_client"],
+      "steps": [
+        {
+          "function": "list_posts",
+          "params": {"limit": 200, "source": "favorites", "safe_for_work": false},
+          "var_name": "posts",
+          "description": "every PostSummary carries is_root_user_uploaded (bool); the >1 MiB page exercises the chunked evaluate read"
+        },
+        {
+          "function": "get_post_details",
+          "params": {"post_id": {"var": "flagged.id"}},
+          "var_name": "flagged_details",
+          "description": "the post record agrees with the list verdict (True), children carry their own bool"
+        },
+        {
+          "function": "get_post_details",
+          "params": {"post_id": {"var": "clean.id"}},
+          "var_name": "clean_details",
+          "description": "the post record agrees with the list verdict (False)"
+        }
+      ]
+    },
+    {
+      "name": "uploaded_source_status_matches_preflight",
+      "title": "Animate a flagged and an unflagged source; the result status matches the pre-flight verdict",
+      "workflow": "get_post_details(TEST_SOURCE_POST_ID).user_id -> list_posts -> animate(flagged) + animate(clean) -> is_root_user_uploaded equal + moderation_kind classified -> delete_video (cleanup)",
+      "user_problem": "User batches img2vid and needs the returned status to say, without combining flags, whether a moderation is the source-scoped hard stop (uploaded_source) or ordinary retryable moderation (standard).",
+      "skip_reason": "Consumes two real generations (one usually moderated) on the extension transport.",
+      "fixtures": ["extension_client"],
+      "steps": [
+        {
+          "function": "list_posts",
+          "params": {"limit": 200, "source": "favorites", "safe_for_work": false, "include_raw_data": true},
+          "var_name": "posts",
+          "description": "own images split into a flagged and an unflagged source"
+        },
+        {
+          "function": "animate",
+          "params": {"params": {"frame": {"var": "f'post:{source.id}'"}, "prompt": "slow cinematic zoom", "resolution": "480p", "duration": "6s"}},
+          "var_name": "result",
+          "description": "result.is_root_user_uploaded == source.is_root_user_uploaded; moderated -> moderation_kind uploaded_source/standard, else None"
+        },
+        {
+          "function": "delete_video",
+          "params": {"video_id": {"var": "result.video_id"}},
+          "var_name": "deleted",
+          "description": "cleanup unmoderated videos",
+          "cleanup": true
+        }
+      ]
+    },
+    {
+      "name": "composer_option_menus_roundtrip",
+      "title": "Set duration / resolution / aspect on every 2026-09 video composer and restore the user's choice",
+      "workflow": "list_posts(own image + video) -> post composer (Make Video -> Add Prompt) select_menu_option -> read back -> restore; home Video mode set_video_options -> read back -> restore; extend select_duration -> read back -> restore; assert no generation POST",
+      "user_problem": "Grok moved video options into sticky menu triggers; the user's requested 6s / 720p must actually apply, and probing must not leave their composer preferences changed.",
+      "skip_reason": "Requires the extension bridge + a real Chrome logged into Grok with an own image and video in favorites. No generation.",
+      "fixtures": ["extension_client"],
+      "steps": [
+        {
+          "raw_code": [
+            "dur0 = await shown(DURATION_TRIGGER_LABELS)",
+            "assert await select_menu_option(t, DURATION_TRIGGER_LABELS, '6s') is True",
+            "assert await shown(DURATION_TRIGGER_LABELS) == '6s'",
+            "await set_video_options(t, resolution='720p', duration=6, aspect_ratio='2:3')",
+            "assert await select_duration(t, other) is True",
+            "# finally: restore every initial value; assert not await monitor.wait_for_request(timeout=1)"
+          ],
+          "description": "each composer's menu trigger reads back the requested value, then the initial sticky values are restored"
+        }
+      ]
+    },
+    {
       "name": "pool_parallel_generation",
       "title": "Run N generations in parallel via BrowserWorkerPool",
       "workflow": "BrowserWorkerPool(2 workers) -> submit N jobs -> wait -> verify all completed",

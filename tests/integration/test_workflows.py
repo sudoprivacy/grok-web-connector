@@ -25,6 +25,12 @@ Optional environment variables:
 Coverage — maps 1:1 to scenarios.json:
   browse_favorite_unfavorite    list/detail/favorite/verify/unfavorite
   img2vid_roundtrip             create_video(post:) + child verification
+  uploaded_source_preflight_filter
+                                list_posts flag -> get_post_details agrees
+  uploaded_source_status_matches_preflight
+                                pre-flight flag -> animate -> moderation_kind
+  composer_option_menus_roundtrip
+                                set/read-back/restore composer option menus
   upload2vid_retry_without_reupload
                                 dict-API upload + direct-REST retry via file:
   upload_images_then_reuse      standalone upload_images + reuse
@@ -220,6 +226,205 @@ async def test_extension_composer_img2vid(extension_client):
         if result.video_id and not result.moderated:
             with contextlib.suppress(Exception):
                 await c.delete_video(result.video_id)
+
+
+# ---------------------------------------------------------------------------
+# Scenario: uploaded_source_preflight_filter (no generation)
+# ---------------------------------------------------------------------------
+@pytest.mark.integration
+async def test_uploaded_source_preflight_filter(extension_client):
+    """list_posts -> split on Grok's uploaded-source verdict -> confirm each side
+    against get_post_details (and its children). No generation, no quota.
+
+    Real journey: before an img2vid batch, drop the sources Grok routes through
+    its stricter uploaded-photo moderation. Over transport='extension' a
+    200-post page is >1 MiB, so this is also the regression guard for the
+    chunked evaluate read (the bridge used to drop with 'extension
+    disconnected').
+    """
+    c = extension_client
+    posts = await c.list_posts(limit=200, source="favorites", safe_for_work=False)
+    if len(posts) < 100:
+        pytest.skip(f"need >=100 favorites for a >1 MiB page, found {len(posts)}")
+    assert all(isinstance(p.is_root_user_uploaded, bool) for p in posts), (
+        "Grok returns isRootUserUploaded on every listed post"
+    )
+    flagged = next((p for p in posts if p.is_root_user_uploaded), None)
+    clean = next((p for p in posts if p.is_root_user_uploaded is False), None)
+    if flagged is None or clean is None:
+        pytest.skip("favorites need both a flagged and an unflagged post")
+
+    for summary in (flagged, clean):
+        details = await c.get_post_details(summary.id)
+        assert details.is_root_user_uploaded is summary.is_root_user_uploaded, (
+            f"list_posts and get_post_details disagree on {summary.id}"
+        )
+        assert all(isinstance(ch.is_root_user_uploaded, bool) for ch in details.children)
+
+
+# ---------------------------------------------------------------------------
+# Scenario: uploaded_source_status_matches_preflight (2 generations)
+# ---------------------------------------------------------------------------
+@pytest.mark.integration
+async def test_uploaded_source_status_matches_preflight(extension_client):
+    """list_posts -> pick one flagged + one unflagged own image -> animate each
+    -> the result carries the SAME verdict, and a moderated result is
+    classified by moderation_kind ('uploaded_source' hard stop vs 'standard').
+
+    Consumes one generation per source; the flagged one is usually moderated —
+    that is the status under test. Unmoderated videos are deleted afterwards.
+    """
+    c = extension_client
+    me = (await c.get_post_details(TEST_SOURCE_POST_ID)).user_id
+    posts = await c.list_posts(
+        limit=200, source="favorites", safe_for_work=False, include_raw_data=True
+    )
+    own_images = [
+        p
+        for p in posts
+        if p.media_type == "MEDIA_POST_TYPE_IMAGE" and (p.raw_data or {}).get("userId") == me
+    ]
+    flagged = next((p for p in own_images if p.is_root_user_uploaded), None)
+    clean = next((p for p in own_images if p.is_root_user_uploaded is False), None)
+    if flagged is None or clean is None:
+        pytest.skip("need an own flagged and an own unflagged image in favorites")
+
+    for source in (flagged, clean):
+        result = await c.animate(
+            {
+                "frame": f"post:{source.id}",
+                "prompt": "slow cinematic zoom",
+                "resolution": "480p",
+                "duration": "6s",
+            }
+        )
+        try:
+            assert result.is_root_user_uploaded is source.is_root_user_uploaded, (
+                f"pre-flight ({source.is_root_user_uploaded}) and result "
+                f"({result.is_root_user_uploaded}) disagree for {source.id}"
+            )
+            expected = None
+            if result.moderated:
+                expected = "uploaded_source" if source.is_root_user_uploaded else "standard"
+            assert result.moderation_kind == expected
+            if not result.moderated:
+                # The composer's duration menu is sticky (Grok's default shows
+                # 10s): a sub-10s video proves the 6s choice actually applied.
+                dur = result.duration_s or (await c._fetch_video_duration(result.video_id))[0]
+                assert dur is not None and dur < 10, f"requested 6s, got a {dur}s video"
+        finally:
+            if result.video_id and not result.moderated:
+                with contextlib.suppress(Exception):
+                    await c.delete_video(result.video_id)
+
+
+# ---------------------------------------------------------------------------
+# Scenario: composer_option_menus_roundtrip (no generation)
+# ---------------------------------------------------------------------------
+@pytest.mark.integration
+async def test_composer_option_menus_roundtrip(extension_client):
+    """Open each 2026-09 video composer -> set duration / resolution (/ aspect)
+    through the shipped helpers -> read the menu trigger back -> restore the
+    user's sticky choice. No submit, no generation (asserted).
+
+    Regression guard for the menu-trigger composers (post Make Video -> Add
+    Prompt, Imagine home in Video mode, extend overlay), where the previous
+    inline 6s / 720p buttons and radios silently no-op'd.
+    """
+    import json as _json
+
+    from grok_web.actions.composer_menu import (
+        ASPECT_TRIGGER_LABELS,
+        DURATION_TRIGGER_LABELS,
+        RESOLUTION_TRIGGER_LABELS,
+        _read_trigger,
+        select_menu_option,
+    )
+    from grok_web.actions.extend_seed import select_duration
+    from grok_web.actions.imagine_input import set_mode, set_video_options
+    from grok_web.actions.network_monitor import CDPMonitor
+
+    c = extension_client
+    t = c._tab
+
+    async def shown(labels):
+        return await _read_trigger(t, _json.dumps(list(labels)))
+
+    me = (await c.get_post_details(TEST_SOURCE_POST_ID)).user_id
+    posts = await c.list_posts(
+        limit=100, source="favorites", safe_for_work=False, include_raw_data=True
+    )
+    own = [p for p in posts if (p.raw_data or {}).get("userId") == me]
+    image = next((p for p in own if p.media_type == "MEDIA_POST_TYPE_IMAGE"), None)
+    video = next((p for p in own if p.media_type == "MEDIA_POST_TYPE_VIDEO"), None)
+    if image is None or video is None:
+        pytest.skip("need an own image and an own video post in favorites")
+
+    async with CDPMonitor(t, "/app-chat/conversations/", method="POST") as monitor:
+        # 1. Post composer (img2vid with settings).
+        await c.select_post({"post_id": image.id})
+        await c._click_inline_post_button("制作视频", "Make Video")
+        await asyncio.sleep(1.2)
+        await c._click_menuitem("添加提示", "Add Prompt", "Add prompt")
+        await asyncio.sleep(2.5)
+        dur0, res0 = await shown(DURATION_TRIGGER_LABELS), await shown(RESOLUTION_TRIGGER_LABELS)
+        assert dur0 in ("6s", "10s") and res0 in ("480p", "720p", "1080p"), (
+            f"post composer menu triggers missing: duration={dur0!r} resolution={res0!r}"
+        )
+        try:
+            for labels, value in (
+                (DURATION_TRIGGER_LABELS, "6s"),
+                (DURATION_TRIGGER_LABELS, "10s"),
+                (RESOLUTION_TRIGGER_LABELS, "720p"),
+                (RESOLUTION_TRIGGER_LABELS, "480p"),
+            ):
+                assert await select_menu_option(t, labels, value) is True
+                assert await shown(labels) == value
+        finally:
+            await select_menu_option(t, DURATION_TRIGGER_LABELS, dur0)
+            await select_menu_option(t, RESOLUTION_TRIGGER_LABELS, res0)
+
+        # 2. Imagine home composer in Video mode (upload2vid options).
+        await t.get("https://grok.com/imagine")
+        await asyncio.sleep(5)
+        assert await set_mode(t, "video") == "视频"
+        home0 = (
+            await shown(RESOLUTION_TRIGGER_LABELS),
+            await shown(DURATION_TRIGGER_LABELS),
+            await shown(ASPECT_TRIGGER_LABELS),
+        )
+        try:
+            await set_video_options(t, resolution="720p", duration=6, aspect_ratio="2:3")
+            assert (
+                await shown(RESOLUTION_TRIGGER_LABELS),
+                await shown(DURATION_TRIGGER_LABELS),
+                await shown(ASPECT_TRIGGER_LABELS),
+            ) == ("720p", "6s", "2:3")
+        finally:
+            await set_video_options(
+                t,
+                resolution=home0[0],
+                duration=int(home0[1].rstrip("s")),
+                aspect_ratio=home0[2],
+            )
+
+        # 3. Extend overlay (the zh variant has no duration menu yet).
+        await c.select_post({"post_id": video.id})
+        await c._click_inline_post_button(
+            "扩展", "Extend", "扩展视频", "延长视频", "Extend video", "Extend Video"
+        )
+        await asyncio.sleep(2.5)
+        ext0 = await shown(DURATION_TRIGGER_LABELS)
+        if ext0 is not None:
+            other = "+10s" if ext0 == "+6s" else "+6s"
+            try:
+                assert await select_duration(t, other) is True
+                assert await shown(DURATION_TRIGGER_LABELS) == other
+            finally:
+                await select_duration(t, ext0)
+
+        assert not await monitor.wait_for_request(timeout=1), "must not submit a generation"
+    await t.get("https://grok.com/imagine")
 
 
 # ---------------------------------------------------------------------------

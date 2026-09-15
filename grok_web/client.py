@@ -1049,6 +1049,58 @@ class GrokClient(ResponseParser):
             )
         return result
 
+    # ai-dev-browser's extension bridge (ext_bridge.py, <= v0.38.1) serves its
+    # WebSocket at the websockets default max_size of 1 MiB: an evaluate result
+    # bigger than that — a 100-post /rest/media/post/list page is ~1.2 MB —
+    # closes the socket ("extension disconnected"). Slices of this many UTF-16
+    # units stay well under the cap even after JSON escaping / multi-byte UTF-8.
+    _EXTENSION_EVAL_CHUNK_CHARS = 150_000
+
+    async def _evaluate_large_result(self, js_code: str) -> str:
+        """Evaluate a ``Promise<string>`` expression and pull the string back in
+        slices — the extension-transport counterpart of
+        :meth:`_evaluate_with_recovery` for responses that can exceed the
+        bridge's message cap. Drop once the bridge lifts its cap.
+        """
+        import contextlib
+        import json as json_module
+        import uuid
+
+        key = json_module.dumps(f"__gwc_result_{uuid.uuid4().hex}")
+        length_str = await self._evaluate_with_recovery(
+            f"(async () => {{ const s = await {js_code.strip()}; "
+            f"window[{key}] = s; return String(s.length); }})()",
+            await_promise=True,
+            return_by_value=True,
+        )
+        total = int(length_str)
+        parts: list[str] = []
+        pos = 0
+        try:
+            while pos < total:
+                # "<end>:<slice>" — JS picks the end index so a slice never
+                # splits a UTF-16 surrogate pair (emoji in prompts).
+                raw = await self._tab.evaluate(
+                    "((k, a, n) => { const s = window[k]; let e = Math.min(a + n, s.length);"
+                    " const c = s.charCodeAt(e - 1);"
+                    " if (e < s.length && c >= 0xD800 && c <= 0xDBFF) e -= 1;"
+                    " return e + ':' + s.slice(a, e); })"
+                    f"({key}, {pos}, {self._EXTENSION_EVAL_CHUNK_CHARS})",
+                    return_by_value=True,
+                )
+                if not isinstance(raw, str) or ":" not in raw:
+                    raise GrokAPIError(
+                        "Browser evaluation lost the stashed response mid-read "
+                        f"(extension transport; got {type(raw).__name__})."
+                    )
+                end_str, chunk = raw.split(":", 1)
+                parts.append(chunk)
+                pos = int(end_str)
+        finally:
+            with contextlib.suppress(Exception):
+                await self._tab.evaluate(f"delete window[{key}]")
+        return "".join(parts)
+
     async def _wait_for_selector(
         self,
         selector: str,
@@ -1137,9 +1189,12 @@ class GrokClient(ResponseParser):
         }})()
         """
 
-        result_str = await self._evaluate_with_recovery(
-            js_code, await_promise=True, return_by_value=True
-        )
+        if getattr(self, "_extension_mode", False):
+            result_str = await self._evaluate_large_result(js_code)
+        else:
+            result_str = await self._evaluate_with_recovery(
+                js_code, await_promise=True, return_by_value=True
+            )
 
         result = json_module.loads(result_str)
 
@@ -1343,6 +1398,11 @@ class GrokClient(ResponseParser):
         media_type: str | None = None,
     ) -> list[PostSummary]:
         """List posts with basic metadata, with automatic pagination.
+
+        Each PostSummary already carries ``is_root_user_uploaded`` — Grok's
+        pre-flight verdict that animating the post goes through its stricter
+        uploaded-photo moderation. Filter an img2vid batch on it here instead of
+        spending a generation per source to discover the hard stop.
 
         Args:
             limit: Maximum number of posts to return, or None for all.
@@ -1640,7 +1700,9 @@ class GrokClient(ResponseParser):
         Returns a PostDetails whose ``original_post_id`` is the IMMEDIATE
         parent (None at the root) and ``children`` are the immediate children.
         To walk the WHOLE lineage up to the root (e.g. find the source image
-        behind a video), use :meth:`get_post_ancestry`.
+        behind a video), use :meth:`get_post_ancestry`. ``is_root_user_uploaded``
+        (on the post and each child) says upfront whether generating FROM that
+        post goes through Grok's stricter uploaded-photo moderation.
         """
         data = await self._api_request("POST", MEDIA_POST_GET_ENDPOINT, {"id": post_id})
         post_data = data.get("post", data)
@@ -3311,9 +3373,12 @@ class GrokClient(ResponseParser):
         whether the inline '制作视频' / Make Video button is present. The button's
         presence is profile/account-scoped: the SAME post can show it in a user's
         normal browser but NOT in an automation profile (anti-bot / trust /
-        feature-flag state). When it's absent, :meth:`animate` will get a
-        chat-mode reply and raise :class:`GrokModerationError`, so gate on this
-        first::
+        feature-flag state). It does NOT detect Grok's stricter uploaded-photo
+        moderation path — there the button IS present and the gen is moderated;
+        check ``(await client.get_post_details(post_id)).is_root_user_uploaded``
+        (or the same field from :meth:`list_posts`) for that. When the button is
+        absent, :meth:`animate` will get a chat-mode reply and raise
+        :class:`GrokModerationError`, so gate on this first::
 
             if await client.can_animate(post_id):
                 await client.animate({"frame": f"post:{post_id}", ...})
@@ -6254,6 +6319,10 @@ class GrokClient(ResponseParser):
               browser profile — open the post URL in the UI to check). Not a
               parser bug; retrying the same source in the same profile is
               unlikely to help. See :meth:`can_animate` to check upfront.
+            * Result ``moderation_kind == "uploaded_source"`` → the frame is on
+              Grok's stricter uploaded-photo path: hard stop, don't retry this
+              frame (pre-flight: ``PostDetails.is_root_user_uploaded``).
+              ``"standard"`` is ordinary noisy moderation — a retry can pass.
 
         Examples:
             await client.animate({
@@ -8996,6 +9065,8 @@ class GrokClient(ResponseParser):
               GrokAPIError with visible-button dump.
             * Submenu item missing (label rename) → GrokAPIError with
               available menuitems dumped.
+            * Requested duration / resolution not offered by the composer's
+              option menu → GrokAPIError listing the offered values.
             * 生成视频 submit absent after composer setup →
               GrokAPIError.
             * Rate-limit / quota reclassification applies (raises
@@ -9006,6 +9077,11 @@ class GrokClient(ResponseParser):
         import asyncio
 
         from ._internal import parse_video_ndjson_response
+        from .actions.composer_menu import (
+            DURATION_TRIGGER_LABELS,
+            RESOLUTION_TRIGGER_LABELS,
+            select_menu_option,
+        )
         from .actions.extend_seed import enable_focus_emulation
         from .actions.network_monitor import CDPMonitor
 
@@ -9086,24 +9162,28 @@ class GrokClient(ResponseParser):
                 # / prompt + click the composer's generate button.
                 await asyncio.sleep(1.5 * self._ui_delay)
 
-                # Duration: 6 / 10. Default 10 is no-op.
-                if duration != 10:
-                    if duration not in (6, 10):
-                        logger.warning(f"duration={duration} not in (6, 10); using 10.")
-                    else:
-                        await self._click_inline_post_button(f"{duration}s")
-                        await asyncio.sleep(0.3 * self._ui_delay)
-
-                # Resolution: 480p / 720p. Default 720p is no-op.
-                if resolution != "720p":
-                    res_label = resolution if resolution.endswith("p") else f"{resolution}p"
-                    if res_label not in ("480p", "720p"):
-                        logger.warning(
-                            f"resolution={resolution!r} not in (480p, 720p); using 720p."
-                        )
-                    else:
-                        await self._click_inline_post_button(res_label)
-                        await asyncio.sleep(0.3 * self._ui_delay)
+                # Duration / resolution. 2026-09: each is a composer MENU
+                # trigger (视频时长 / Video duration showing "10s", 视频分辨率 /
+                # Video resolution showing "480p") and Grok keeps the last
+                # choice, so the requested value is selected every time — a
+                # "default" is no longer a safe no-op. Older composers rendered
+                # inline 6s / 720p buttons; fall back to those.
+                if duration not in (6, 10):
+                    logger.warning(f"duration={duration} not in (6, 10); using 10.")
+                    duration = 10
+                res_label = resolution if resolution.endswith("p") else f"{resolution}p"
+                if res_label not in ("480p", "720p"):
+                    logger.warning(f"resolution={resolution!r} not in (480p, 720p); using 720p.")
+                    res_label = "720p"
+                for trigger_labels, value in (
+                    (DURATION_TRIGGER_LABELS, f"{duration}s"),
+                    (RESOLUTION_TRIGGER_LABELS, res_label),
+                ):
+                    if not await select_menu_option(
+                        self._tab, trigger_labels, value, delay=self._ui_delay
+                    ):
+                        await self._click_inline_post_button(value)
+                    await asyncio.sleep(0.3 * self._ui_delay)
 
                 # Aspect ratio via 宽高比 submenu.
                 if aspect_ratio and aspect_ratio not in ("", "2:3"):

@@ -3,8 +3,8 @@
 The new UI has a bottom input bar on grok.com/imagine with:
 - Upload button + hidden file input (multiple images)
 - Contenteditable text editor (tiptap/ProseMirror) with @ references
-- Mode radios: 图片 / 视频
-- Video options: 480p/720p, 6s/10s, aspect ratio dropdown
+- Mode radios: 图片 / 视频 (English UI: Image / Video)
+- Video options: resolution / duration / aspect ratio menu triggers (2026-09)
 - Submit button (enabled after image upload)
 """
 
@@ -15,6 +15,12 @@ from pathlib import Path
 from ai_dev_browser import cdp
 
 from ..exceptions import GrokAPIError
+from .composer_menu import (
+    ASPECT_TRIGGER_LABELS,
+    DURATION_TRIGGER_LABELS,
+    RESOLUTION_TRIGGER_LABELS,
+    select_menu_option,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -258,7 +264,8 @@ async def get_current_mode(tab) -> str:
                 if (r.getAttribute('aria-checked') === 'true') {
                     // 2026-07 UI: label lives in aria-label (textContent may
                     // be empty on icon-only radios). Fall back to textContent.
-                    const label = (r.getAttribute('aria-label') || r.textContent || '').trim();
+                    const raw = (r.getAttribute('aria-label') || r.textContent || '').trim();
+                    const label = ({Image: '图片', Video: '视频'})[raw] || raw;  // English UI
                     if (label === '图片' || label === '视频') return label;
                 }
             }
@@ -284,6 +291,7 @@ async def set_mode(tab, mode: str, *, delay: float = 1.0) -> str:
     # Normalize
     mode_map = {"image": "图片", "video": "视频", "图片": "图片", "视频": "视频"}
     target = mode_map.get(mode.lower(), mode)
+    target_en = {"图片": "Image", "视频": "Video"}.get(target, target)  # English UI label
 
     current = await get_current_mode(tab)
     if current == target:
@@ -300,7 +308,7 @@ async def set_mode(tab, mode: str, *, delay: float = 1.0) -> str:
             const radios = document.querySelectorAll('[role="radio"]');
             for (const r of radios) {{
                 const label = (r.getAttribute('aria-label') || r.textContent || '').trim();
-                if (label === '{target}') {{
+                if (label === '{target}' || label === '{target_en}') {{
                     r.click();
                     return true;
                 }}
@@ -337,19 +345,27 @@ async def set_video_options(
         aspect_ratio: e.g., "2:3", "16:9"
         delay: UI delay multiplier
     """
-    # Resolution radio
+    # 2026-09: resolution / duration / aspect ratio are composer MENU triggers
+    # with a sticky choice (see actions.composer_menu). Older UIs used radios
+    # and a plain aspect dropdown — fall back to those when no trigger shows.
     if resolution:
         label = resolution if resolution.endswith("p") else f"{resolution}p"
-        await _click_radio(tab, label)
+        if not await select_menu_option(tab, RESOLUTION_TRIGGER_LABELS, label, delay=delay):
+            await _click_radio(tab, label)
         await asyncio.sleep(0.3 * delay)
 
-    # Duration radio
     if duration:
         label = f"{duration}s"
-        await _click_radio(tab, label)
+        if not await select_menu_option(tab, DURATION_TRIGGER_LABELS, label, delay=delay):
+            await _click_radio(tab, label)
         await asyncio.sleep(0.3 * delay)
 
-    # Aspect ratio dropdown
+    if aspect_ratio and await select_menu_option(
+        tab, ASPECT_TRIGGER_LABELS, aspect_ratio, delay=delay
+    ):
+        return
+
+    # Legacy aspect ratio dropdown
     if aspect_ratio:
         ar_btn = await tab.query_selector('button[aria-label="宽高比"]')
         if not ar_btn:

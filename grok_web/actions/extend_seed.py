@@ -106,16 +106,22 @@ async def enable_focus_emulation(tab) -> None:
 
 
 async def select_duration(tab, duration: str) -> bool:
-    """Click the ``+6s`` / ``+10s`` toggle in the extend panel.
+    """Select the ``+6s`` / ``+10s`` extend window length.
 
-    Grok's current extend UI exposes window length as two small buttons
-    next to the "退出扩展模式" control. Clicking them adjusts the
-    selection window on the filmstrip accordingly. No-op if ``duration``
-    is None. Warns (and returns False) on unknown values.
+    2026-09 UI: a ``Video duration`` menu trigger showing the current value
+    (see :mod:`grok_web.actions.composer_menu`). Older UIs exposed two small
+    toggle buttons next to the "退出扩展模式" control. Either way the choice
+    adjusts the selection window on the filmstrip. No-op if ``duration`` is
+    None. Warns (and returns False) when neither layout offers the value.
     """
+    from .composer_menu import DURATION_TRIGGER_LABELS, select_menu_option
+
     if not duration:
         return False
-    label = f"+{duration.rstrip('s')}s"  # normalize '6s' → '+6s'
+    label = f"+{duration.strip().lstrip('+').rstrip('s')}s"  # '6s' / '+6s' → '+6s'
+    if await select_menu_option(tab, DURATION_TRIGGER_LABELS, label):
+        await asyncio.sleep(0.2)
+        return True
     fired = await tab.evaluate(
         r"""
         (() => {
