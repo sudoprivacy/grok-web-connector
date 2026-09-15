@@ -950,6 +950,15 @@ class GrokClient(ResponseParser):
                     await self._browser.connection.send(
                         cdp.target.close_target(target_id=self._ext_tab_target_id)
                     )
+            # Drop OUR driver connections to the local bridge (never the user's
+            # Chrome). ai-dev-browser caches BrowserClient per host:port and
+            # reuses it while `connection.closed` is False — a connection left
+            # open here stays "not closed" after its event loop ends, so the next
+            # asyncio.run() session reused it and failed "Event loop is closed".
+            if self._browser is not None:
+                with contextlib.suppress(Exception):
+                    await self._browser.close()
+                self._browser = None
             self._initialized = False
             return
         # Auto-save cookies on successful exit (no exception)
@@ -1091,7 +1100,8 @@ class GrokClient(ResponseParser):
                 if not isinstance(raw, str) or ":" not in raw:
                     raise GrokAPIError(
                         "Browser evaluation lost the stashed response mid-read "
-                        f"(extension transport; got {type(raw).__name__})."
+                        f"(extension transport; got {type(raw).__name__}).",
+                        retryable=True,
                     )
                 end_str, chunk = raw.split(":", 1)
                 parts.append(chunk)
@@ -1397,12 +1407,14 @@ class GrokClient(ResponseParser):
         safe_for_work: bool = True,
         media_type: str | None = None,
     ) -> list[PostSummary]:
-        """List posts with basic metadata, with automatic pagination.
+        """Use when: enumerating LIKED / favorited posts with per-post metadata.
 
-        Each PostSummary already carries ``is_root_user_uploaded`` — Grok's
-        pre-flight verdict that animating the post goes through its stricter
-        uploaded-photo moderation. Filter an img2vid batch on it here instead of
-        spending a generation per source to discover the hard stop.
+        Each PostSummary already carries ``is_root_user_uploaded`` — filter an
+        img2vid batch on it here (one call, zero generations) instead of a
+        generation or a :meth:`get_post_details` per source. Scope limits:
+        ``limit`` defaults to 40 — pass ``limit=None`` to walk every page; your
+        own 2026 Imagine creations are NOT listed here (see
+        :meth:`list_generations`, whose items don't carry the flag).
 
         Args:
             limit: Maximum number of posts to return, or None for all.
@@ -1410,6 +1422,7 @@ class GrokClient(ResponseParser):
                 ``media_type`` set this is the count of MATCHING posts.
             source: Filter by source type:
                 - "favorites": Your saved/favorited posts (default)
+                - a raw Grok enum, e.g. "MEDIA_POST_SOURCE_LIKED" (passed through)
                 - None: All public posts
             include_raw_data: Include raw API response in each PostSummary
             media_type: Keep only image or video posts — ``"image"`` /
@@ -1428,6 +1441,10 @@ class GrokClient(ResponseParser):
                 differentiates them. Don't rely on this to unlock
                 enumeration of NSFW user-generated content — that
                 channel hasn't been found.
+
+        Failure:
+            * Session blocked (401/403, Cloudflare challenge) →
+              :class:`GrokAuthError` (retryable=False — re-authenticate first).
         """
         # Map user-friendly source names to API values
         api_source = source
@@ -1695,14 +1712,20 @@ class GrokClient(ResponseParser):
         return None
 
     async def get_post_details(self, post_id: str) -> PostDetails:
-        """Get full details of a post including all child videos.
+        """Use when: you have ONE post id and need its record.
 
-        Returns a PostDetails whose ``original_post_id`` is the IMMEDIATE
-        parent (None at the root) and ``children`` are the immediate children.
-        To walk the WHOLE lineage up to the root (e.g. find the source image
-        behind a video), use :meth:`get_post_ancestry`. ``is_root_user_uploaded``
-        (on the post and each child) says upfront whether generating FROM that
-        post goes through Grok's stricter uploaded-photo moderation.
+        Returns a PostDetails: ``original_post_id`` is the IMMEDIATE parent
+        (None at the root), ``children`` the immediate children, and
+        ``is_root_user_uploaded`` (on the post and each child) says upfront
+        whether generating FROM it hits Grok's stricter uploaded-photo
+        moderation. For many posts use :meth:`list_posts` (same flag, one
+        call); to walk the lineage to the root use :meth:`get_post_ancestry`.
+
+        Failure:
+            * Post deleted, or not resolvable by REST (some edit-chain roots
+              exist only in the UI) → :class:`GrokNotFoundError`
+              (retryable=False) — when pre-filtering stored ids, skip it.
+            * Session blocked (401/403) → :class:`GrokAuthError`.
         """
         data = await self._api_request("POST", MEDIA_POST_GET_ENDPOINT, {"id": post_id})
         post_data = data.get("post", data)
@@ -1745,7 +1768,12 @@ class GrokClient(ResponseParser):
         return ancestry
 
     async def check_video_moderated(self, video_id: str) -> bool:
-        """Check whether a generated video was moderated by Grok.
+        """Use when: you need the POST-RENDER moderation verdict for a video you didn't generate with ``verify_final=True``.
+
+        Returns a bare bool — it can't tell ordinary moderation from the
+        uploaded-source hard stop. When generating, prefer
+        ``verify_final=True``: the result's ``moderated`` then includes this
+        verdict and ``moderation_kind`` classifies it, with no second call.
 
         Unlike the ``moderated`` field on ``VideoGenerationResult`` — which
         only reflects the immediate NDJSON response from the generation
@@ -1773,6 +1801,9 @@ class GrokClient(ResponseParser):
             >>> if not result.moderated and await client.check_video_moderated(result.video_id):
             ...     # post-render moderation caught it — retry with different frames
             ...     ...
+
+        Failure:
+            * ``video_id`` not found → :class:`GrokNotFoundError` (retryable=False).
         """
         data = await self._api_request("POST", MEDIA_POST_GET_ENDPOINT, {"id": video_id})
         post = data.get("post", data)
@@ -4169,7 +4200,14 @@ class GrokClient(ResponseParser):
         return gen_result
 
     async def extend_video(self, params, **legacy_kwargs) -> VideoExtendResult:
-        """Extend a specific video by its post id.
+        """Use when: continuing an existing VIDEO (a new clip seeded from its tail or ``seed_start``).
+
+        Returns a VideoExtendResult — branch on its ``moderation_kind``, no
+        follow-up call: ``"uploaded_source"`` means this video is on Grok's
+        stricter uploaded-photo path, so don't retry it. Extending a batch?
+        Drop videos whose ``is_root_user_uploaded`` is True first (from
+        :meth:`list_posts` / :meth:`get_post_details` — the flag is per post,
+        so read it on the VIDEO, not its source image).
 
         Canonical shape (v0.19.0+) — dict-style, matching create_video /
         create_image / edit_image::
@@ -4207,14 +4245,17 @@ class GrokClient(ResponseParser):
             moderation verdict, seed drift metadata, and
             duration_s / cumulative_duration_s.
 
-        Raises:
-            GrokAPIError: If select_post cannot land on video_id,
-                the menu item is missing, the seed drag drifts
-                outside ``SEED_DRIFT_TOLERANCE`` (1.0s), or
-                generation fails.
-            TypeError: If ``params`` is not a dict (or, for the
-                deprecated positional form, a ``video_id`` string), or
-                if ``video_id`` is missing.
+        Failure:
+            * ``select_post`` can't land on ``video_id``, the Extend control is
+              missing, or the seed drag drifts outside
+              ``SEED_DRIFT_TOLERANCE`` (1.0s) → GrokAPIError.
+            * ``duration`` not offered by the extend overlay's duration menu →
+              GrokAPIError (retryable=False; use "6s" / "10s").
+            * Grok returned a ``video_id`` but the chain didn't grow (phantom
+              extension) → :class:`GrokGenerationFailedError`
+              (retryable=True — vary the prompt or ``seed_start``).
+            * ``params`` not a dict (or, for the deprecated positional form, a
+              ``video_id`` string), or ``video_id`` missing → TypeError.
 
         Legacy form (deprecated v0.19.0, removed v0.20.0)::
 
@@ -5970,7 +6011,8 @@ class GrokClient(ResponseParser):
                 raise GrokAPIError(
                     f"NDJSON body missing and REST recovery failed: {e}. "
                     f"The video was created (id={video_id}) but its details "
-                    f"could not be fetched."
+                    f"could not be fetched.",
+                    retryable=True,
                 ) from e
 
         # Attach uploaded file IDs so the caller can retry via 'file:' refs
@@ -6294,6 +6336,12 @@ class GrokClient(ResponseParser):
         Grok-native 'post:<id>' (or bare image_id) or a local file path — and
         an optional motion ``prompt``.
 
+        Returns a VideoGenerationResult — branch on its ``moderation_kind``, no
+        follow-up call. Animating a batch? Drop frames whose
+        ``is_root_user_uploaded`` is True first (from :meth:`list_posts` /
+        :meth:`get_post_details`): they run on Grok's stricter uploaded-photo
+        moderation.
+
         Args:
             params: Dict with keys from ANIMATE_IMAGE_KEYS (see grok_web.schema).
                 Per-key descriptions below are generated from
@@ -6319,10 +6367,8 @@ class GrokClient(ResponseParser):
               browser profile — open the post URL in the UI to check). Not a
               parser bug; retrying the same source in the same profile is
               unlikely to help. See :meth:`can_animate` to check upfront.
-            * Result ``moderation_kind == "uploaded_source"`` → the frame is on
-              Grok's stricter uploaded-photo path: hard stop, don't retry this
-              frame (pre-flight: ``PostDetails.is_root_user_uploaded``).
-              ``"standard"`` is ordinary noisy moderation — a retry can pass.
+            * Returned ``moderation_kind == "uploaded_source"`` → don't retry
+              this frame; ``"standard"`` → a retry or reworded prompt can pass.
 
         Examples:
             await client.animate({
@@ -6363,6 +6409,7 @@ class GrokClient(ResponseParser):
         (from :meth:`create_reference`) keeps a character/subject consistent
         across videos. Grok consumes References ONLY in video gen — there is
         no reference->image path (for image-from-image use :meth:`img2img`).
+        Returns a VideoGenerationResult — branch on its ``moderation_kind``.
 
         Args:
             params: Dict with keys from REFERENCE_VIDEO_KEYS (see grok_web.schema).
@@ -8626,6 +8673,14 @@ class GrokClient(ResponseParser):
         Passing ``images=`` here still works (mode auto-detected below) but is
         deprecated (removed v0.21) and warns. See docs/API_v0.20_redesign.md.
 
+        Returns a VideoGenerationResult — branch on ``moderation_kind``
+        (``"uploaded_source"`` = hard stop for that source, ``"standard"`` =
+        retryable) instead of combining flags or calling
+        :meth:`check_video_moderated`; add ``verify_final=True`` to fold in the
+        post-render verdict. Scope limit: the text-only path does NOT apply
+        ``duration`` / ``resolution`` (it warns when you pass them) — check
+        ``result.duration_s`` for the actual length.
+
         Mode is auto-detected from params:
         - No images → txt2vid
         - images with 'post:<uuid>' → img2vid (navigate to post, generate video)
@@ -8677,6 +8732,17 @@ class GrokClient(ResponseParser):
             helps, or wait a minute); all defensive timeouts are
             bounded so you get a clear error within ~30s rather than a
             hang.
+
+        Failure:
+            * Grok answered in chat mode instead of generating →
+              :class:`GrokModerationError` (retryable=False for that source in
+              that profile).
+            * Throttle banner → :class:`GrokRateLimitError` (retryable=True after
+              a global backoff); quota banner → :class:`GrokQuotaExceededError`
+              (retryable=False until the reset).
+            * Transport drop under anti-abuse (see above) → GrokAPIError
+              (retryable=True).
+            * Composer option not offered → GrokAPIError (retryable=False).
 
         Examples:
             # txt2vid
@@ -8782,7 +8848,16 @@ class GrokClient(ResponseParser):
             aspect_ratio = "2:3" if not images else None
 
         if not images:
-            # txt2vid — text prompt only
+            # txt2vid — text prompt only. This path doesn't apply duration /
+            # resolution yet; say so rather than silently ignoring them.
+            ignored = [k for k in ("duration", "resolution") if k in params]
+            if ignored:
+                logger.warning(
+                    "create_video (txt2vid): %s not applied on the text-only path — "
+                    "Grok's composer keeps its last-used values; check "
+                    "result.duration_s for the actual length.",
+                    ", ".join(ignored),
+                )
             result = await self._create_video_from_text(
                 prompt=prompt,
                 aspect_ratio=aspect_ratio,

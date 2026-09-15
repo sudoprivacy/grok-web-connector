@@ -92,9 +92,9 @@ async def select_menu_option(
         delay: UI delay multiplier for the read-back polling.
 
     Failure:
-        GrokAPIError when the trigger exists but ``value`` is not among its
-        options (the message lists what IS offered) or the selection did not
-        stick. Pick a listed value; don't retry the same one.
+        GrokAPIError (``retryable=False``) when the trigger exists but ``value``
+        is not among its options (the message lists what IS offered) or the
+        selection did not stick. Pick a listed value; don't retry the same one.
     """
     labels_json = json.dumps(list(trigger_labels))
     current = await _read_trigger(tab, labels_json)
@@ -112,7 +112,8 @@ async def select_menu_option(
             return False
         raise GrokAPIError(
             f"Composer option {value!r} is not offered by the {trigger_labels[-1]!r} "
-            f"menu (currently {current!r}); available: {result.get('available')}."
+            f"menu (currently {current!r}); available: {result.get('available')}.",
+            retryable=False,
         )
 
     for _ in range(10):
@@ -122,5 +123,6 @@ async def select_menu_option(
             return True
     raise GrokAPIError(
         f"Picked {value!r} in the {trigger_labels[-1]!r} menu but the trigger still "
-        f"shows {current!r} — Grok may have changed the composer menu."
+        f"shows {current!r} — Grok may have changed the composer menu.",
+        retryable=False,
     )

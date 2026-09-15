@@ -2,35 +2,50 @@
 
 
 class GrokError(Exception):
-    """Base exception for all Grok-related errors."""
+    """Base exception for all Grok-related errors.
 
-    pass
+    ``retryable`` is the machine-readable half of every failure — branch on it
+    instead of parsing the message: True → the same call can succeed on retry
+    (after any backoff the class documents); False → it can't, change the input
+    or stop; None → unknown, read the message.
+    """
+
+    retryable: bool | None = None
 
 
 class GrokAuthError(GrokError):
-    """Raised when request is blocked (401/403)."""
+    """Raised when request is blocked (401/403). Not retryable as-is:
+    re-authenticate first."""
 
-    pass
+    retryable = False
 
 
 class GrokAPIError(GrokError):
     """Raised when API request fails."""
 
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        *,
+        retryable: bool | None = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        if retryable is not None:
+            self.retryable = retryable
 
 
 class GrokNotFoundError(GrokAPIError):
-    """Raised when a resource is not found (404)."""
+    """Raised when a resource is not found (404). Not retryable."""
 
-    pass
+    retryable = False
 
 
 class GrokConfigError(GrokError):
-    """Raised when configuration is invalid or missing."""
+    """Raised when configuration is invalid or missing. Not retryable: fix the call."""
 
-    pass
+    retryable = False
 
 
 class GrokGenerationFailedError(GrokAPIError):
@@ -51,7 +66,7 @@ class GrokGenerationFailedError(GrokAPIError):
     phrasing or seed usually clears it.
     """
 
-    pass
+    retryable = True
 
 
 class GrokModerationError(GrokAPIError):
@@ -75,9 +90,11 @@ class GrokModerationError(GrokAPIError):
 
     This is NOT a parser bug (the connector used to raise a confusing
     "Failed to parse video generation response" here). Retrying the SAME
-    source in the SAME profile is unlikely to help. The offending chat
-    ``message`` is on ``.chat_message`` for inspection.
+    source in the SAME profile is unlikely to help (``retryable = False``).
+    The offending chat ``message`` is on ``.chat_message`` for inspection.
     """
+
+    retryable = False
 
     def __init__(self, message: str, chat_message: str | None = None):
         super().__init__(message)
@@ -87,6 +104,8 @@ class GrokModerationError(GrokAPIError):
 class GrokRateLimitError(GrokAPIError):
     """
     Raised when Grok rate-limits or anti-abuse-throttles the session.
+
+    ``retryable = True`` — but only after a GLOBAL backoff (see below).
 
     Detection sources (any one):
     - NDJSON error with code 8 / "too many requests" text
@@ -115,7 +134,7 @@ class GrokRateLimitError(GrokAPIError):
             # Or wait until next hour if near boundary
     """
 
-    pass
+    retryable = True
 
 
 class GrokQuotaExceededError(GrokRateLimitError):
@@ -124,7 +143,7 @@ class GrokQuotaExceededError(GrokRateLimitError):
     Distinct from :class:`GrokRateLimitError` (transient throttle) —
     quota errors mean this account is done generating until the next
     reset window (typically 24 hours). Do NOT retry on a backoff loop;
-    stop the run and wait for the quota cycle.
+    stop the run and wait for the quota cycle (``retryable = False``).
 
     Detection: UI banners matching patterns like "今日生成已达上限",
     "daily limit", "quota exceeded".
@@ -145,4 +164,4 @@ class GrokQuotaExceededError(GrokRateLimitError):
             await asyncio.sleep(600)
     """
 
-    pass
+    retryable = False

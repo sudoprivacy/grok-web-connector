@@ -914,6 +914,14 @@ class TestPostActions2026UIRedesign:
             "delete_post",
             "delete_image",
             "upgrade_video",
+            # v0.21.5 cli-steering audit: the uploaded-source workflow surface
+            "list_posts",
+            "get_post_details",
+            "check_video_moderated",
+            "animate",
+            "extend_video",
+            "create_video",
+            "reference_video",
         ],
     )
     def test_docstring_has_use_when_and_failure(self, method_name):

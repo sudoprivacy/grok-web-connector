@@ -63,8 +63,9 @@ class TestSelectMenuOption:
 
     def test_unoffered_value_lists_available(self):
         page = _Page(current="480p", options=("480p", "720p", "1080p"))
-        with pytest.raises(GrokAPIError, match=r"available: \['480p', '720p', '1080p'\]"):
+        with pytest.raises(GrokAPIError, match=r"available: \['480p', '720p', '1080p'\]") as exc:
             _select(page, "4k")
+        assert exc.value.retryable is False  # pick a listed value, don't retry
 
     def test_selection_that_does_not_stick_raises(self):
         page = _Page(current="10s", sticks=False)

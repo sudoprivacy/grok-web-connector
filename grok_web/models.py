@@ -29,11 +29,12 @@ def classify_video_moderation(
     ``VideoGenerationResult.moderation_kind`` and
     ``VideoExtendResult.moderation_kind``.
 
-    * not moderated                               → None
+    * not moderated                                 → None
     * moderated + source on the uploaded-photo path → ``"uploaded_source"``
-      (Grok's stricter safeguards — a HARD STOP, retrying the source won't help)
-    * moderated otherwise                         → ``"standard"`` (noisy, many
-      false positives — a retry or a reworded prompt can pass)
+    * moderated otherwise                           → ``"standard"``
+
+    What each value means for the caller is defined once, on
+    :attr:`VideoGenerationResult.moderation_kind`.
     """
     if not moderated:
         return None
@@ -41,16 +42,14 @@ def classify_video_moderation(
 
 
 _ROOT_USER_UPLOADED_POST_DOC = (
-    "Grok's PRE-FLIGHT uploaded-source verdict for THIS post (isRootUserUploaded "
-    "on /rest/media/post/list and /get — no generation needed). True → a video "
-    "generated FROM this post goes through Grok's STRICTER uploaded-photo "
-    "moderation ('Generations from uploaded photos have extra safeguards'); if "
-    "it is moderated the result reports moderation_kind='uploaded_source', a "
-    "hard stop. Filter a batch up front: "
-    "[p for p in posts if not p.is_root_user_uploaded]. It is Grok's own "
-    "verdict: set even when nothing was uploaded, and PER POST (a video can be "
-    "flagged while its source image isn't) — check the post you generate FROM. "
-    "None only if Grok omitted the field."
+    "Filter on this BEFORE generating from the post (zero generations): "
+    "[p for p in posts if not p.is_root_user_uploaded]. True → a video made FROM "
+    "this post goes through Grok's stricter uploaded-photo moderation ('Generations "
+    "from uploaded photos have extra safeguards'); if moderated, the result's "
+    "moderation_kind is 'uploaded_source'. Grok's own per-post verdict "
+    "(isRootUserUploaded on /rest/media/post/list and /get): set even when nothing "
+    "was uploaded, and a video can be flagged while its source image isn't — check "
+    "the post you generate FROM. None only if Grok omitted the field."
 )
 
 
@@ -608,16 +607,11 @@ class VideoGenerationResult(BaseModel):
     is_root_user_uploaded: bool = Field(
         False,
         description=(
-            "True when Grok classifies the ROOT of this video's chain as a "
-            "user-uploaded source → generations off it go through Grok's "
-            "STRICTER 'uploaded-photo' moderation (UI banner: 'Generations from "
-            "uploaded photos have extra safeguards to prevent inappropriate "
-            "content'). Don't combine it with `moderated` yourself — branch on "
-            "moderation_kind ('uploaded_source' = hard stop). The same verdict "
-            "is available BEFORE generating as PostSummary/PostDetails."
-            "is_root_user_uploaded. Grok sets it even when you uploaded NOTHING "
-            "(it misclassifies in-Grok roots); the strict behavior applies "
-            "regardless. Sourced from "
+            "Raw signal behind moderation_kind — branch on moderation_kind "
+            "instead. True when Grok put this video's source on its stricter "
+            "uploaded-photo moderation path (even if nothing was uploaded); the "
+            "same verdict is readable BEFORE generating as PostSummary / "
+            "PostDetails.is_root_user_uploaded. Sourced from "
             "streamingVideoGenerationResponse.isRootUserUploaded."
         ),
     )
@@ -772,11 +766,8 @@ class VideoExtendResult(BaseModel):
     is_root_user_uploaded: bool = Field(
         False,
         description=(
-            "True when Grok classifies the ROOT of this chain as a "
-            "user-uploaded source → the STRICTER 'uploaded-photo' mod path. "
-            "Branch on moderation_kind rather than combining this with "
-            "moderated. Grok may set it even with no real upload. See "
-            "VideoGenerationResult."
+            "Raw signal behind moderation_kind — branch on moderation_kind "
+            "instead. See VideoGenerationResult.is_root_user_uploaded."
         ),
     )
     progress: int = Field(100, description="Generation progress (100 = complete)")

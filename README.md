@@ -68,6 +68,20 @@ elif result.moderation_kind == "standard":
     ...  # ordinary (noisy) moderation: a retry can pass
 ```
 
+## Errors
+
+Every exception subclasses `GrokError` and carries `retryable` (`True` / `False` / `None` = unknown). Branch on it, not on the message:
+
+```python
+from grok_web.exceptions import GrokError
+
+try:
+    result = await client.animate({"frame": f"post:{pid}", "prompt": "slow zoom"})
+except GrokError as e:
+    if e.retryable is False:
+        ...  # change the input or stop: the same call won't succeed
+```
+
 ## Auth
 
 Automatic. First run opens browser for login, cookies saved to `~/.grok-config.json`. Subsequent runs reuse cookies.
