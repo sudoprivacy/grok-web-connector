@@ -14,7 +14,13 @@ import re
 
 import pytest
 
-from grok_web.actions.composer_menu import DURATION_TRIGGER_LABELS, select_menu_option
+from grok_web.actions.composer_menu import (
+    ASPECT_ALIASES,
+    AUDIO_TOGGLE_LABELS,
+    DURATION_TRIGGER_LABELS,
+    select_menu_option,
+    toggle_switch,
+)
 from grok_web.actions.extend_seed import select_duration
 from grok_web.exceptions import GrokAPIError
 
@@ -71,6 +77,56 @@ class TestSelectMenuOption:
         page = _Page(current="10s", sticks=False)
         with pytest.raises(GrokAPIError, match="still shows '10s'"):
             _select(page, "6s")
+
+
+class _TogglePage:
+    """Fake page for the aria-pressed composer toggles ('Video audio')."""
+
+    def __init__(self, pressed: bool | None, flips: bool = True):
+        self.pressed = pressed
+        self.flips = flips
+        self.clicks = 0
+
+    async def evaluate(self, js, **kwargs):
+        clicked = js.rstrip().endswith("true)")
+        if self.pressed is None:
+            return json.dumps({"found": False})
+        if clicked:
+            self.clicks += 1
+            if self.flips:
+                self.pressed = not self.pressed
+        return json.dumps({"found": True, "pressed": self.pressed})
+
+
+class TestToggleSwitch:
+    def test_no_control_returns_false(self):
+        page = _TogglePage(pressed=None)
+        assert asyncio.run(toggle_switch(page, AUDIO_TOGGLE_LABELS, False, delay=0)) is False
+
+    def test_already_in_state_is_a_no_op(self):
+        page = _TogglePage(pressed=True)
+        assert asyncio.run(toggle_switch(page, AUDIO_TOGGLE_LABELS, True, delay=0)) is True
+        assert page.clicks == 0
+
+    def test_flips_and_reads_back(self):
+        page = _TogglePage(pressed=True)  # Grok's sticky default: audio on
+        assert asyncio.run(toggle_switch(page, AUDIO_TOGGLE_LABELS, False, delay=0)) is True
+        assert page.clicks == 1 and page.pressed is False
+
+    def test_stuck_toggle_raises(self):
+        page = _TogglePage(pressed=True, flips=False)
+        with pytest.raises(GrokAPIError, match="still reads") as exc:
+            asyncio.run(toggle_switch(page, AUDIO_TOGGLE_LABELS, False, delay=0))
+        assert exc.value.retryable is False
+
+
+class TestAspectAliases:
+    @pytest.mark.parametrize(
+        ("alias", "menu_value"),
+        [("portrait", "2:3"), ("landscape", "16:9"), ("square", "1:1"), ("auto", "Auto")],
+    )
+    def test_alias_maps_to_menu_label(self, alias, menu_value):
+        assert ASPECT_ALIASES[alias] == menu_value
 
 
 class TestExtendSelectDuration:

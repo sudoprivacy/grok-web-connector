@@ -1111,6 +1111,18 @@ class GrokClient(ResponseParser):
                 await self._tab.evaluate(f"delete window[{key}]")
         return "".join(parts)
 
+    async def _evaluate_string(self, js_code: str) -> str:
+        """Evaluate a ``Promise<string>`` expression, transport-aware.
+
+        ONE place decides how a page-context result comes back: the extension
+        bridge drops any message over ~1 MiB (a REST list page, a downloaded
+        video's base64), so extension transport pulls the string in slices
+        while CDP keeps the one-shot evaluate.
+        """
+        if getattr(self, "_extension_mode", False):
+            return await self._evaluate_large_result(js_code)
+        return await self._evaluate_with_recovery(js_code, await_promise=True, return_by_value=True)
+
     async def _wait_for_selector(
         self,
         selector: str,
@@ -1199,12 +1211,7 @@ class GrokClient(ResponseParser):
         }})()
         """
 
-        if getattr(self, "_extension_mode", False):
-            result_str = await self._evaluate_large_result(js_code)
-        else:
-            result_str = await self._evaluate_with_recovery(
-                js_code, await_promise=True, return_by_value=True
-            )
+        result_str = await self._evaluate_string(js_code)
 
         result = json_module.loads(result_str)
 
@@ -2453,7 +2460,9 @@ class GrokClient(ResponseParser):
                     }
                 })()
             """.replace("__URL__", _json.dumps(url)).replace("__CREDS__", _json.dumps(creds))
-            raw = await self._tab.evaluate(js, await_promise=True)
+            # Transport-aware: an image's base64 can exceed the extension
+            # bridge's ~1 MiB message cap (see _evaluate_string).
+            raw = await self._evaluate_string(js)
             try:
                 return _json.loads(raw) if isinstance(raw, str) else {}
             except Exception:
@@ -4540,7 +4549,9 @@ class GrokClient(ResponseParser):
                 }}
             }})()
             """
-            raw = await self._tab.evaluate(js_code, await_promise=True, return_by_value=True)
+            # Transport-aware: a video's base64 is megabytes, far past the
+            # extension bridge's ~1 MiB message cap (see _evaluate_string).
+            raw = await self._evaluate_string(js_code)
             return json_module.loads(raw)
 
         # Build attempt list: (url_to_fetch, credentials_mode, description)
@@ -6396,6 +6407,8 @@ class GrokClient(ResponseParser):
             "timeout",
             "wait_for_video",
             "verify_final",
+            "audio",
+            "last_frame",
         ):
             if k in p:
                 inner[k] = p[k]
@@ -6448,7 +6461,7 @@ class GrokClient(ResponseParser):
             "images": [f"ref:{r}" for r in references],
             "prompt": p.get("prompt", ""),
         }
-        for k in ("resolution", "duration", "aspect_ratio", "timeout"):
+        for k in ("resolution", "duration", "aspect_ratio", "timeout", "audio"):
             if k in p:
                 inner[k] = p[k]
         return await self.create_video(inner, _internal=True)
@@ -8222,6 +8235,9 @@ class GrokClient(ResponseParser):
         self,
         prompt: str,
         aspect_ratio: str = "portrait",
+        duration: int = 10,
+        resolution: str = "720p",
+        audio: bool | None = None,
         timeout: int = 300,
         wait_for_video: bool = True,
     ) -> VideoGenerationResult:
@@ -8236,12 +8252,18 @@ class GrokClient(ResponseParser):
 
         Args:
             prompt: Text description of the video to generate
-            aspect_ratio: "portrait" (9:16), "square" (1:1), or "landscape" (16:9)
+            aspect_ratio: A Grok menu value ("2:3", "16:9", …) or an alias
+                ("portrait" / "landscape" / "square" / "auto")
+            duration: Seconds — Grok's menu offers 6 / 10 / 15 (2026-09)
+            resolution: "480p" / "720p" / "1080p" (2026-09)
+            audio: True/False for the Video audio toggle; None leaves Grok's
+                (sticky) current choice alone
             timeout: Max seconds to wait for video generation (default 300).
                     While txt2vid is usually fast (~30s), we use a generous timeout
                     to handle network delays and server-side queueing.
-            wait_for_video: Wait for video element to load (default True).
-                           Set False to return immediately after URL redirect.
+            wait_for_video: DEPRECATED (v0.21.6) — Grok streams the video
+                           inline, so the call always waits for the stream;
+                           passing False only logs a warning.
 
         Returns:
             VideoGenerationResult with video_id (the post ID from redirect URL)
@@ -8263,167 +8285,119 @@ class GrokClient(ResponseParser):
         await self._tab.get(f"{self.BASE_URL}/imagine")
         await asyncio.sleep(3 * d)
 
-        # Step 1: Verify we're in Video mode (should be default)
-        model_btn = await self._tab.select('button[aria-label="模型选择"]')
-        if model_btn:
-            mode_text = await self._tab.evaluate(
-                'document.querySelector(\'button[aria-label="模型选择"]\')?.innerText || ""'
-            )
-            # If showing "图片", switch to "视频"
-            if "图片" in mode_text or "Image" in mode_text:
-                await model_btn.click()
-                await asyncio.sleep(1 * d)
+        # Step 1: Video mode + options. Grok's 2026-09 composer REMEMBERS the
+        # last choice, so mode / duration / resolution / aspect / audio are all
+        # applied and read back through the shared helpers (composer_menu) —
+        # the legacy 模型选择 popper walk silently no-op'd on this composer.
+        from .actions.imagine_input import set_mode, set_video_options
 
-                await self._tab.evaluate("""
-                    (function() {
-                        const popper = document.querySelector('[data-radix-popper-content-wrapper]');
-                        if (!popper) return 'no menu';
-
-                        const menuItems = popper.querySelectorAll('[role="menuitem"]');
-                        for (const item of menuItems) {
-                            if (item.innerText.includes('视频') ||
-                                item.innerText.includes('Video')) {
-                                item.click();
-                                return 'clicked video';
-                            }
-                        }
-                        return 'not found';
-                    })()
-                """)
-                await asyncio.sleep(1 * d)
-
-        # Step 2: Select aspect ratio if needed
-        aspect_map = {"portrait": 0, "square": 1, "landscape": 2}
-        aspect_index = aspect_map.get(aspect_ratio, 0)
-
-        model_btn = await self._tab.select('button[aria-label="模型选择"]')
-        if model_btn:
-            await model_btn.click()
-            await asyncio.sleep(1 * d)
-
-        await self._tab.evaluate(f"""
-            (function() {{
-                const popper = document.querySelector('[data-radix-popper-content-wrapper]');
-                if (!popper) return 'no menu';
-
-                const buttons = popper.querySelectorAll('button');
-                if (buttons.length > {aspect_index}) {{
-                    buttons[{aspect_index}].click();
-                    return 'clicked aspect ' + {aspect_index};
-                }}
-                return 'no aspect buttons';
-            }})()
-        """)
+        await set_mode(self._tab, "video", delay=d)
         await asyncio.sleep(0.5 * d)
+        await set_video_options(
+            self._tab,
+            resolution=resolution,
+            duration=duration,
+            aspect_ratio=aspect_ratio,
+            audio=audio,
+            delay=d,
+        )
 
-        # Close menu
-        await self._tab.evaluate("document.body.click()")
-        await asyncio.sleep(0.5 * d)
-
-        # Step 3: Fill the prompt input
-        escaped_prompt = prompt.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-        fill_result = await self._tab.evaluate(f"""
-            (function() {{
-                const editor = document.querySelector('.tiptap.ProseMirror') ||
-                               document.querySelector('[contenteditable="true"]') ||
-                               document.querySelector('.ProseMirror');
-                if (!editor) return 'not found';
-
-                editor.focus();
-                editor.innerHTML = '<p>{escaped_prompt}</p>';
-                editor.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                return 'ok';
-            }})()
-        """)
-        if fill_result == "not found":
-            raise GrokAPIError("Could not find prompt editor on imagine page")
-
+        # Step 2: Fill the prompt — shared robust fill (verifies the text stuck
+        # and works on a backgrounded tab / extension transport).
+        await self._fill_prompt_robust(prompt)
         await asyncio.sleep(1 * d)
 
-        # Step 4: Click the submit button. Pick the locale-robust selector in ONE
-        # evaluate (automation profile = '提交', real English profile = 'Submit';
-        # both type=submit) so we don't burn a 10s select-timeout on a miss.
-        submit_sel = await self._tab.evaluate(
-            "(document.querySelector('button[aria-label=\"提交\"]') ? 'button[aria-label=\"提交\"]'"
-            " : document.querySelector('button[aria-label=\"Submit\"]') ? 'button[aria-label=\"Submit\"]'"
-            " : document.querySelector('button[type=\"submit\"]') ? 'button[type=\"submit\"]' : '')"
+        if not wait_for_video:
+            # Say it instead of ignoring it: the 2026-09 composer streams the
+            # video inline, and the stream is the only place the video_id
+            # appears, so there is nothing to return early with.
+            logger.warning(
+                "create_video (txt2vid): wait_for_video=False no longer returns early — "
+                "Grok streams the video inline, so the call must read the stream to get a "
+                "video_id. Waiting for the render; use wait_for_video_completion() on an "
+                "in-progress result if you need to hand off."
+            )
+
+        # Step 3: Submit and CAPTURE THE STREAM. Grok streams the video inline as
+        # NDJSON (same shape every other path parses), so the verdict —
+        # moderated / progress / isRootUserUploaded — is real data here too; the
+        # old code hardcoded moderated=False. Do NOT poll ``self._tab.target.url``
+        # for the redirect: adb's cached target metadata doesn't update over the
+        # extension bridge, so that wait timed out while the video generated fine
+        # (live ``location.href`` is the fallback below).
+        from ._internal import parse_video_ndjson_response
+        from .actions.network_monitor import CDPMonitor
+
+        async with CDPMonitor(self._tab, "/app-chat/conversations/", method="POST") as monitor:
+            clicked = await self._tab.evaluate(
+                "((() => {"
+                "  const b = [...document.querySelectorAll('button')].find(x => {"
+                "    const r = x.getBoundingClientRect();"
+                "    if (!(r.width > 0 && r.height > 0)) return false;"
+                "    const al = (x.getAttribute('aria-label') || '').trim();"
+                "    return al === '提交' || al === 'Submit' || x.getAttribute('type') === 'submit';"
+                "  });"
+                "  if (!b) return 'no-submit';"
+                "  if (b.disabled || b.getAttribute('aria-disabled') === 'true') return 'disabled';"
+                "  const r = b.getBoundingClientRect();"
+                "  const o = {bubbles: true, cancelable: true, clientX: r.x + r.width / 2,"
+                "             clientY: r.y + r.height / 2, pointerType: 'mouse', button: 0,"
+                "             pointerId: 1, isPrimary: true};"
+                "  b.dispatchEvent(new PointerEvent('pointerdown', o));"
+                "  b.dispatchEvent(new MouseEvent('mousedown', o));"
+                "  b.dispatchEvent(new PointerEvent('pointerup', o));"
+                "  b.dispatchEvent(new MouseEvent('mouseup', o));"
+                "  b.dispatchEvent(new MouseEvent('click', o));"
+                "  return 'clicked';"
+                "})())"
+            )
+            if clicked == "no-submit":
+                raise GrokAPIError("Could not find 提交/Submit submit button", retryable=False)
+            if clicked == "disabled":
+                raise GrokAPIError(
+                    "txt2vid: the Submit button is disabled — the prompt didn't land "
+                    "or Grok is still mounting the composer.",
+                    retryable=True,
+                )
+            if not await monitor.wait_for_request(timeout=20):
+                raise GrokAPIError(
+                    "txt2vid: clicked Submit but no POST /app-chat/conversations/* "
+                    "fired within 20s (composer not ready, or Grok silently "
+                    "disabled submit — rate limit).",
+                    retryable=True,
+                )
+            await monitor.wait_for_body(timeout=timeout)
+
+        gen_result = parse_video_ndjson_response(
+            monitor.body, parent_post_id="", statsig_id=monitor.statsig_id
         )
-        submit_btn = await self._tab.select(submit_sel) if submit_sel else None
-        if submit_btn:
-            await submit_btn.click()
-        else:
-            raise GrokAPIError("Could not find 提交/Submit submit button")
+        # Rate-limit / quota reclassification (raises on a throttle banner).
+        gen_result = await self._reclassify_or_return(gen_result)
+        gen_result.mode = "text"
 
-        # Step 5: Wait for URL to change to /imagine/post/{id}
-        start_time = asyncio.get_event_loop().time()
-        post_id = None
-
-        while asyncio.get_event_loop().time() - start_time < timeout:
-            current_url = self._tab.target.url
-            # Extract post ID from URL like https://grok.com/imagine/post/{uuid}
-            match = re.search(r"/imagine/post/([a-f0-9-]+)", current_url)
+        # Resolve the DURABLE post. Grok's stream sometimes carries a
+        # per-stream videoId that never persists; the page it lands on is
+        # authoritative, so fall back to live location.href when the streamed
+        # id doesn't resolve.
+        durable_id = gen_result.video_id
+        if durable_id:
+            try:
+                await self.get_post_details(durable_id)
+            except GrokNotFoundError:
+                durable_id = None
+            except Exception:
+                pass
+        if not durable_id:
+            url = await self._tab.evaluate("location.href")
+            match = re.search(r"/imagine/post/([a-f0-9-]{36})", str(url or ""))
             if match:
-                post_id = match.group(1)
-                break
-            await asyncio.sleep(1)
-
-        if not post_id:
-            raise GrokAPIError("Timeout waiting for video generation redirect")
-
-        # Step 6: Optionally wait for video element to actually load
-        # (URL redirects quickly but video takes ~25-30s to render)
-        video_ready = False
-        if wait_for_video:
-            remaining_time = timeout - (asyncio.get_event_loop().time() - start_time)
-            wait_start = asyncio.get_event_loop().time()
-
-            while asyncio.get_event_loop().time() - wait_start < remaining_time:
-                video_info = await self._tab.evaluate("""
-                    (function() {
-                        const videos = document.querySelectorAll('video');
-                        if (videos.length === 0) return {found: false};
-
-                        // Check if any video has loaded (readyState >= 2 = HAVE_CURRENT_DATA)
-                        for (const v of videos) {
-                            if (v.readyState >= 2 && v.duration > 0) {
-                                return {
-                                    found: true,
-                                    duration: v.duration,
-                                    src: v.src || ''
-                                };
-                            }
-                        }
-                        return {found: false};
-                    })()
-                """)
-
-                # Handle list format
-                found = False
-                if isinstance(video_info, dict):
-                    found = video_info.get("found", False)
-                elif isinstance(video_info, list):
-                    for item in video_info:
-                        if item[0] == "found" and item[1].get("value"):
-                            found = True
-                            break
-
-                if found:
-                    video_ready = True
-                    break
-
-                await asyncio.sleep(1)
-
-        # Build result - for txt2vid, the post_id IS the video
-        return VideoGenerationResult(
-            video_id=post_id,
-            # txt2vid has no image source; the video post IS the
-            # top-level post, so source and parent both point at it.
-            source_post_id=post_id,
-            parent_post_id=post_id,
-            moderated=False,  # If we got a redirect, it wasn't moderated
-            progress=100 if video_ready or not wait_for_video else 50,
-            mode="text",  # txt2vid mode
-        )
+                durable_id = match.group(1)
+        if durable_id:
+            gen_result.video_id = durable_id
+        # txt2vid has no image source; the video post IS the top-level post.
+        gen_result.source_post_id = gen_result.video_id
+        gen_result.parent_post_id = gen_result.video_id
+        return gen_result
 
     async def _attach_reference_mention(self, name: str, *, delay: float = 1.0) -> bool:
         """Attach one saved reference to the composer via the ``@`` popup.
@@ -8489,32 +8463,13 @@ class GrokClient(ResponseParser):
         )
         return bool(editor_text and name in str(editor_text))
 
-    async def _set_video_pills(self, duration: int, resolution: str) -> None:
-        """Best-effort: click the Video-mode duration / resolution toolbar
-        pills (6s/10s/15s, 480p/720p). Silent no-op if a pill isn't present —
-        the composer default (captured as 6s / 720p) then applies.
-        """
-        import json as _json
-
-        labels = [f"{int(duration)}s", str(resolution)]
-        pills_js = (
-            "((wants)=>{const vis=el=>{const r=el.getBoundingClientRect();"
-            " return r.width>2&&r.height>2&&r.x>300;};"
-            " const btns=[...document.querySelectorAll('button')].filter(vis);"
-            " for(const w of wants){const b=btns.find(x=>(x.textContent||'').trim()===w); if(b)b.click();}"
-            " return true;})(__WANTS__)"
-        ).replace("__WANTS__", _json.dumps(labels))
-        try:
-            await self._tab.evaluate(pills_js, await_promise=False)
-        except Exception as e:  # noqa: BLE001 — cosmetic pill-setting, never fatal
-            logger.debug("[_set_video_pills] skipped: %s", e)
-
     async def _create_video_from_reference(
         self,
         reference_ids: list[str],
         prompt: str = "",
         duration: int = 6,
         resolution: str = "720p",
+        audio: bool | None = None,
         timeout: int = 600,
     ) -> VideoGenerationResult:
         """Generate a video conditioned on saved reference(s) — the
@@ -8533,7 +8488,7 @@ class GrokClient(ResponseParser):
         import asyncio
         import re
 
-        from .actions.imagine_input import click_submit, set_mode, set_prompt
+        from .actions.imagine_input import click_submit, set_mode, set_prompt, set_video_options
 
         # Resolve ref ids -> names (the @-popup lists references by name).
         # Fail fast before any UI setup if an id is unknown.
@@ -8563,7 +8518,11 @@ class GrokClient(ResponseParser):
         with contextlib.suppress(Exception):  # mode segmented-control label churn
             await set_mode(self._tab, "Video", delay=d)
         await asyncio.sleep(0.5 * d)
-        await self._set_video_pills(duration, resolution)
+        # 2026-09 composer: duration / resolution / audio are sticky controls —
+        # apply and read back through the shared helper (see composer_menu).
+        await set_video_options(
+            self._tab, resolution=resolution, duration=duration, audio=audio, delay=d
+        )
 
         if prompt:
             await set_prompt(self._tab, prompt, delay=d)
@@ -8677,9 +8636,9 @@ class GrokClient(ResponseParser):
         (``"uploaded_source"`` = hard stop for that source, ``"standard"`` =
         retryable) instead of combining flags or calling
         :meth:`check_video_moderated`; add ``verify_final=True`` to fold in the
-        post-render verdict. Scope limit: the text-only path does NOT apply
-        ``duration`` / ``resolution`` (it warns when you pass them) — check
-        ``result.duration_s`` for the actual length.
+        post-render verdict. ``duration`` / ``resolution`` / ``audio`` apply on
+        every path (Grok's composer remembers the last choice, so they are set
+        every call); ``last_frame`` is img2vid-only.
 
         Mode is auto-detected from params:
         - No images → txt2vid
@@ -8835,6 +8794,8 @@ class GrokClient(ResponseParser):
             duration = int(duration.replace("s", ""))
 
         resolution = p.get("resolution", "720p")
+        audio = p.get("audio", True)
+        last_frame = p.get("last_frame")
         preset = p.get("preset", "normal")
         wait_for_video = p.get("wait_for_video", True)
         verify_final = p.get("verify_final", False)
@@ -8848,19 +8809,13 @@ class GrokClient(ResponseParser):
             aspect_ratio = "2:3" if not images else None
 
         if not images:
-            # txt2vid — text prompt only. This path doesn't apply duration /
-            # resolution yet; say so rather than silently ignoring them.
-            ignored = [k for k in ("duration", "resolution") if k in params]
-            if ignored:
-                logger.warning(
-                    "create_video (txt2vid): %s not applied on the text-only path — "
-                    "Grok's composer keeps its last-used values; check "
-                    "result.duration_s for the actual length.",
-                    ", ".join(ignored),
-                )
+            # txt2vid — text prompt only
             result = await self._create_video_from_text(
                 prompt=prompt,
                 aspect_ratio=aspect_ratio,
+                duration=duration,
+                resolution=resolution,
+                audio=audio,
                 timeout=timeout,
                 wait_for_video=wait_for_video,
             )
@@ -8911,6 +8866,8 @@ class GrokClient(ResponseParser):
                     duration=duration,
                     resolution=resolution,
                     aspect_ratio=aspect_ratio,
+                    audio=audio,
+                    last_frame=last_frame,
                 )
                 if preserve_fav and was_favorited is False:
                     try:
@@ -8974,6 +8931,7 @@ class GrokClient(ResponseParser):
                     prompt=prompt,
                     duration=duration,
                     resolution=resolution,
+                    audio=audio,
                     timeout=timeout,
                 )
             elif kind == "upload":
@@ -9079,6 +9037,8 @@ class GrokClient(ResponseParser):
         duration: int = 10,
         resolution: str = "720p",
         aspect_ratio: str = "2:3",
+        audio: bool | None = None,
+        last_frame: str | None = None,
         thumbnail_index: int | None = None,
     ) -> VideoGenerationResult:
         """Use when: img2vid from the image post currently selected on the tab.
@@ -9118,10 +9078,14 @@ class GrokClient(ResponseParser):
             adjustment_prompt: Optional video prompt. Triggers the
                 添加提示 (Add prompt) composer path; without it
                 ``preset='normal'`` uses 快速动画化 (Quick animate).
-            duration: 6 or 10 seconds. Anything else logs a warning
-                and uses 10.
-            resolution: ``"480p"`` or ``"720p"``. Anything else logs a
-                warning and uses 720p.
+            duration: Seconds — Grok's menu offers 6 / 10 / 15 (2026-09).
+            resolution: ``"480p"`` / ``"720p"`` / ``"1080p"`` (2026-09).
+                Whatever Grok's menu offers; an unoffered value raises.
+            audio: True/False for the composer's Video audio toggle;
+                None leaves Grok's (sticky) current choice alone.
+            last_frame: Local image path to end the video on. It is
+                UPLOADED — the generation then runs on Grok's stricter
+                uploaded-photo moderation path.
             aspect_ratio: One of ``"3:2"`` / ``"1:1"`` / ``"9:16"`` /
                 ``"16:9"``. ``"2:3"`` (the pre-2026-06 default) is
                 NOT in the new submenu — passing it leaves Grok on
@@ -9153,9 +9117,12 @@ class GrokClient(ResponseParser):
 
         from ._internal import parse_video_ndjson_response
         from .actions.composer_menu import (
+            AUDIO_TOGGLE_LABELS,
             DURATION_TRIGGER_LABELS,
             RESOLUTION_TRIGGER_LABELS,
+            attach_last_frame,
             select_menu_option,
+            toggle_switch,
         )
         from .actions.extend_seed import enable_focus_emulation
         from .actions.network_monitor import CDPMonitor
@@ -9237,27 +9204,39 @@ class GrokClient(ResponseParser):
                 # / prompt + click the composer's generate button.
                 await asyncio.sleep(1.5 * self._ui_delay)
 
-                # Duration / resolution. 2026-09: each is a composer MENU
-                # trigger (视频时长 / Video duration showing "10s", 视频分辨率 /
-                # Video resolution showing "480p") and Grok keeps the last
-                # choice, so the requested value is selected every time — a
-                # "default" is no longer a safe no-op. Older composers rendered
-                # inline 6s / 720p buttons; fall back to those.
-                if duration not in (6, 10):
-                    logger.warning(f"duration={duration} not in (6, 10); using 10.")
-                    duration = 10
-                res_label = resolution if resolution.endswith("p") else f"{resolution}p"
-                if res_label not in ("480p", "720p"):
-                    logger.warning(f"resolution={resolution!r} not in (480p, 720p); using 720p.")
-                    res_label = "720p"
+                # Duration / resolution / audio. 2026-09: each is a composer
+                # control (视频时长 / Video duration showing "10s", 视频分辨率 /
+                # Video resolution showing "480p", a Video audio toggle) and Grok
+                # keeps the last choice, so every requested value is applied and
+                # read back — a "default" is not a safe no-op. Grok's menu is the
+                # source of truth for which values exist (6s/10s/15s,
+                # 480p/720p/1080p as of 2026-09): an unoffered one raises with
+                # the offered list instead of being silently normalised here.
+                # Older composers rendered inline 6s / 720p buttons; fall back.
+                duration_label = f"{duration}s" if isinstance(duration, int) else str(duration)
+                res_label = str(resolution) if str(resolution).endswith("p") else f"{resolution}p"
                 for trigger_labels, value in (
-                    (DURATION_TRIGGER_LABELS, f"{duration}s"),
+                    (DURATION_TRIGGER_LABELS, duration_label),
                     (RESOLUTION_TRIGGER_LABELS, res_label),
                 ):
                     if not await select_menu_option(
                         self._tab, trigger_labels, value, delay=self._ui_delay
                     ):
                         await self._click_inline_post_button(value)
+                    await asyncio.sleep(0.3 * self._ui_delay)
+
+                if audio is not None:
+                    await toggle_switch(self._tab, AUDIO_TOGGLE_LABELS, audio, delay=self._ui_delay)
+                    await asyncio.sleep(0.2 * self._ui_delay)
+
+                # Last frame (uploaded → stricter uploaded-photo moderation).
+                if last_frame:
+                    if not await attach_last_frame(self._tab, last_frame, delay=self._ui_delay):
+                        raise GrokAPIError(
+                            "last_frame: this composer has no 'Add last frame' slot "
+                            "(Grok shows it on the post-page video composer).",
+                            retryable=False,
+                        )
                     await asyncio.sleep(0.3 * self._ui_delay)
 
                 # Aspect ratio via 宽高比 submenu.

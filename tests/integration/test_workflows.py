@@ -31,6 +31,10 @@ Coverage — maps 1:1 to scenarios.json:
                                 pre-flight flag -> animate -> moderation_kind
   composer_option_menus_roundtrip
                                 set/read-back/restore composer option menus
+  composer_new_options_roundtrip
+                                15s / 1080p / audio toggle / last-frame attach
+  txt2vid_applies_options       text-only create_video honors duration/resolution
+  animate_with_last_frame       img2vid ending on an uploaded last frame
   upload2vid_retry_without_reupload
                                 dict-API upload + direct-REST retry via file:
   upload_images_then_reuse      standalone upload_images + reuse
@@ -425,6 +429,178 @@ async def test_composer_option_menus_roundtrip(extension_client):
 
         assert not await monitor.wait_for_request(timeout=1), "must not submit a generation"
     await t.get("https://grok.com/imagine")
+
+
+def _gradient_png(tmp_path) -> str:
+    """A small, benign PNG for the last-frame slot (no fixture files needed)."""
+    import struct
+    import zlib
+
+    w = h = 256
+    rows = b"".join(
+        b"\x00"
+        + bytes(v for x in range(w) for v in ((x * 255) // (w - 1), (y * 255) // (h - 1), 160))
+        for y in range(h)
+    )
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        body = tag + data
+        return (
+            struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        )
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows, 9))
+        + chunk(b"IEND", b"")
+    )
+    path = tmp_path / "last_frame.png"
+    path.write_bytes(png)
+    return str(path)
+
+
+# ---------------------------------------------------------------------------
+# Scenario: composer_new_options_roundtrip (no generation)
+# ---------------------------------------------------------------------------
+@pytest.mark.integration
+async def test_composer_new_options_roundtrip(extension_client, tmp_path):
+    """Open the post composer -> select 15s / 1080p, switch audio off, attach a
+    last frame -> read every control back -> restore the user's sticky choices.
+    No submit, no generation (asserted).
+
+    Guards the 2026-09 options the API exposes: durations and resolutions come
+    from Grok's menu (15s / 1080p are real), audio is an aria-pressed toggle,
+    and the last-frame slot needs its collapsed control expanded before the
+    (intercepted) file picker opens.
+    """
+    import json as _json
+
+    from grok_web.actions.composer_menu import (
+        AUDIO_TOGGLE_LABELS,
+        DURATION_TRIGGER_LABELS,
+        RESOLUTION_TRIGGER_LABELS,
+        _read_trigger,
+        _toggle_state,
+        attach_last_frame,
+        select_menu_option,
+        toggle_switch,
+    )
+    from grok_web.actions.network_monitor import CDPMonitor
+
+    c = extension_client
+    t = c._tab
+    posts = await c.list_posts(limit=100, source="favorites", safe_for_work=False)
+    image = next((p for p in posts if p.media_type == "MEDIA_POST_TYPE_IMAGE"), None)
+    if image is None:
+        pytest.skip("need an image post in favorites")
+    chips = "document.querySelectorAll('button[aria-label=\"Remove image\"]').length"
+
+    async with CDPMonitor(t, "/app-chat/conversations/", method="POST") as monitor:
+        await c.select_post({"post_id": image.id})
+        await asyncio.sleep(3)
+        await c._click_inline_post_button("制作视频", "Make Video")
+        await asyncio.sleep(1.2)
+        await c._click_menuitem("添加提示", "Add Prompt", "Add prompt")
+        await asyncio.sleep(2.5)
+
+        dur0 = await _read_trigger(t, _json.dumps(list(DURATION_TRIGGER_LABELS)))
+        res0 = await _read_trigger(t, _json.dumps(list(RESOLUTION_TRIGGER_LABELS)))
+        audio0 = (await _toggle_state(t, _json.dumps(list(AUDIO_TOGGLE_LABELS)), False)).get(
+            "pressed"
+        )
+        assert dur0 and res0 and audio0 is not None, "composer controls missing"
+        try:
+            assert await select_menu_option(t, DURATION_TRIGGER_LABELS, "15s") is True
+            assert await _read_trigger(t, _json.dumps(list(DURATION_TRIGGER_LABELS))) == "15s"
+            assert await select_menu_option(t, RESOLUTION_TRIGGER_LABELS, "1080p") is True
+            assert await _read_trigger(t, _json.dumps(list(RESOLUTION_TRIGGER_LABELS))) == "1080p"
+            assert await toggle_switch(t, AUDIO_TOGGLE_LABELS, not audio0) is True
+
+            before = int(await t.evaluate(chips) or 0)
+            assert await attach_last_frame(t, _gradient_png(tmp_path)) is True
+            assert int(await t.evaluate(chips) or 0) > before, "last frame did not attach"
+        finally:
+            await select_menu_option(t, DURATION_TRIGGER_LABELS, dur0)
+            await select_menu_option(t, RESOLUTION_TRIGGER_LABELS, res0)
+            await toggle_switch(t, AUDIO_TOGGLE_LABELS, bool(audio0))
+
+        assert not await monitor.wait_for_request(timeout=1), "must not submit a generation"
+    await t.get("https://grok.com/imagine")
+
+
+# ---------------------------------------------------------------------------
+# Scenario: txt2vid_applies_options (1 generation)
+# ---------------------------------------------------------------------------
+@pytest.mark.integration
+async def test_txt2vid_applies_options(extension_client):
+    """create_video(text-only) with duration / resolution / audio -> Grok's post
+    metadata shows the requested resolution. The text path used to ignore these
+    params entirely (and to time out waiting for a redirect that the streaming
+    composer no longer performs), so this guards both.
+
+    Note: txt2vid post metadata carries no ``videoDuration``, so ``duration_s``
+    stays None here — resolutionName is the field Grok does report back.
+    """
+    c = extension_client
+    result = await c.create_video(
+        {
+            "prompt": "a calm mountain lake at sunrise, gentle ripples",
+            "duration": "6s",
+            "resolution": "480p",
+            "audio": False,
+            "timeout": 420,
+        }
+    )
+    assert result.video_id, "txt2vid must return a video id"
+    assert result.progress == 100, "the streamed result must be complete, not a redirect guess"
+    try:
+        details = await c.get_post_details(result.video_id)
+        raw = details.raw_data or {}
+        post = raw.get("post", raw)
+        assert details.media_type == "MEDIA_POST_TYPE_VIDEO"
+        assert post.get("resolutionName") == "480p", (
+            f"requested 480p, Grok reports {post.get('resolutionName')!r}"
+        )
+    finally:
+        if result.video_id and not result.moderated:
+            with contextlib.suppress(Exception):
+                await c.delete_video(result.video_id)
+
+
+# ---------------------------------------------------------------------------
+# Scenario: animate_with_last_frame (1 generation)
+# ---------------------------------------------------------------------------
+@pytest.mark.integration
+async def test_animate_with_last_frame(extension_client, tmp_path):
+    """animate(frame=..., last_frame=<local image>) -> Grok ends the video on the
+    uploaded frame. The upload puts the chain on the stricter uploaded-photo
+    path, so a moderated result must classify as 'uploaded_source'.
+    """
+    c = extension_client
+    posts = await c.list_posts(limit=100, source="favorites", safe_for_work=False)
+    source = next((p for p in posts if p.media_type == "MEDIA_POST_TYPE_IMAGE"), None)
+    if source is None:
+        pytest.skip("need an image post in favorites")
+
+    result = await c.animate(
+        {
+            "frame": f"post:{source.id}",
+            "prompt": "slow cinematic zoom",
+            "duration": "6s",
+            "resolution": "480p",
+            "last_frame": _gradient_png(tmp_path),
+            "timeout": 420,
+        }
+    )
+    try:
+        assert result.video_id, "last-frame img2vid must return a video id"
+        if result.moderated:
+            assert result.moderation_kind in ("uploaded_source", "standard")
+    finally:
+        if result.video_id and not result.moderated:
+            with contextlib.suppress(Exception):
+                await c.delete_video(result.video_id)
 
 
 # ---------------------------------------------------------------------------

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -102,23 +101,89 @@ class TestSingleDefinition:
             assert desc.startswith("Raw signal behind moderation_kind")
 
 
-class TestTxt2vidIgnoredOptionsWarn:
-    def _client(self):
+class TestVideoOptionsReachEveryPath:
+    """v0.21.6: duration / resolution / audio are applied on every composer path
+    (they used to be silently dropped on txt2vid and reference video), and
+    last_frame reaches the img2vid composer."""
+
+    def _client(self, **mocks):
         c = GrokClient.__new__(GrokClient)
-        c._create_video_from_text = AsyncMock(
-            return_value=VideoGenerationResult(video_id="v", parent_post_id="v", duration_s=10)
-        )
         c.get_post_details = AsyncMock(return_value=PostDetails(id="v", mode="unknown"))
+        for name, mock in mocks.items():
+            setattr(c, name, mock)
         return c
 
-    def test_warns_when_duration_or_resolution_passed(self, caplog):
-        c = self._client()
-        with caplog.at_level(logging.WARNING):
-            asyncio.run(c.create_video({"prompt": "a cat", "duration": "6s", "resolution": "480p"}))
-        assert "duration, resolution not applied on the text-only path" in caplog.text
+    def test_txt2vid_forwards_duration_resolution_audio(self):
+        gen = AsyncMock(
+            return_value=VideoGenerationResult(video_id="v", parent_post_id="v", duration_s=6)
+        )
+        c = self._client(_create_video_from_text=gen)
+        asyncio.run(
+            c.create_video(
+                {"prompt": "a cat", "duration": "6s", "resolution": "480p", "audio": False}
+            )
+        )
+        kwargs = gen.await_args.kwargs
+        assert (kwargs["duration"], kwargs["resolution"], kwargs["audio"]) == (6, "480p", False)
 
-    def test_silent_when_not_passed(self, caplog):
-        c = self._client()
-        with caplog.at_level(logging.WARNING):
-            asyncio.run(c.create_video({"prompt": "a cat"}))
-        assert "not applied on the text-only path" not in caplog.text
+    def test_reference_video_forwards_audio(self):
+        gen = AsyncMock(
+            return_value=VideoGenerationResult(video_id="v", parent_post_id="v", duration_s=6)
+        )
+        c = self._client(
+            _create_video_from_reference=gen, list_references=AsyncMock(return_value=[])
+        )
+        asyncio.run(c.reference_video({"references": ["r1"], "prompt": "hi", "audio": False}))
+        assert gen.await_args.kwargs["audio"] is False
+
+    def test_animate_forwards_audio_and_last_frame(self):
+        c = GrokClient.__new__(GrokClient)
+        c.create_video = AsyncMock(
+            return_value=VideoGenerationResult(video_id="v", parent_post_id="v")
+        )
+        asyncio.run(c.animate({"frame": "post:p1", "audio": False, "last_frame": "C:/tmp/end.png"}))
+        inner = c.create_video.await_args.args[0]
+        assert inner["audio"] is False
+        assert inner["last_frame"] == "C:/tmp/end.png"
+
+    @pytest.mark.parametrize("key", ["audio", "last_frame"])
+    def test_schema_exposes_new_video_params(self, key):
+        from grok_web.schema import ANIMATE_IMAGE_KEYS, PARAMS, VIDEO_KEYS
+
+        assert key in PARAMS and key in VIDEO_KEYS and key in ANIMATE_IMAGE_KEYS
+
+    def test_wait_for_video_is_deprecated_not_ignored(self):
+        """The 2026-09 composer streams the video inline, so the parameter can't
+        short-circuit any more — it must warn, not sit inert."""
+        import inspect
+
+        from grok_web.schema import PARAMS
+
+        src = inspect.getsource(GrokClient._create_video_from_text)
+        assert "if not wait_for_video:" in src and "logger.warning" in src
+        assert "DEPRECATED" in PARAMS["wait_for_video"]["desc"]
+
+    def test_txt2vid_reads_the_stream_for_its_verdict(self):
+        """It used to hardcode moderated=False and poll a cached target URL that
+        never updates over the extension bridge."""
+        import inspect
+
+        src = inspect.getsource(GrokClient._create_video_from_text)
+        # Assert about CODE: the comments name the old behaviour ("used to
+        # hardcode moderated=False"), so strip the docstring and comments first.
+        body = src.split('"""')[-1]
+        code = " ".join(
+            line.split("#")[0] for line in body.splitlines() if not line.strip().startswith("#")
+        )
+        assert "parse_video_ndjson_response" in code
+        assert "moderated=False" not in code
+        assert "target.url" not in code
+
+    def test_menu_is_the_source_of_truth_for_values(self):
+        """15s / 1080p exist in Grok's 2026-09 menus: the connector must not
+        normalise an unknown value away — select_menu_option raises with the
+        offered list instead."""
+        import inspect
+
+        src = inspect.getsource(GrokClient.generate_video_from_current)
+        assert "not in (6, 10)" not in src and 'not in ("480p", "720p")' not in src

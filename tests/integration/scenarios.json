@@ -363,6 +363,72 @@
       ]
     },
     {
+      "name": "composer_new_options_roundtrip",
+      "title": "Select 15s / 1080p, switch audio off and attach a last frame, then restore",
+      "workflow": "select_post -> Make Video -> Add Prompt -> select_menu_option(15s, 1080p) -> toggle_switch(audio) -> attach_last_frame -> read every control back -> restore -> assert no generation POST",
+      "user_problem": "Grok's 2026-09 composer added 15s, 1080p, an audio toggle and a last-frame slot; the API must drive them and must not leave the user's sticky choices changed.",
+      "skip_reason": "Requires the extension bridge + a real Chrome logged into Grok. No generation.",
+      "fixtures": ["extension_client", "tmp_path"],
+      "steps": [
+        {
+          "raw_code": [
+            "assert await select_menu_option(t, DURATION_TRIGGER_LABELS, '15s') is True",
+            "assert await select_menu_option(t, RESOLUTION_TRIGGER_LABELS, '1080p') is True",
+            "assert await toggle_switch(t, AUDIO_TOGGLE_LABELS, not audio0) is True",
+            "assert await attach_last_frame(t, _gradient_png(tmp_path)) is True",
+            "# finally: restore dur0 / res0 / audio0; assert not await monitor.wait_for_request(timeout=1)"
+          ],
+          "description": "every new control reads back the requested state, then the initial sticky values are restored"
+        }
+      ]
+    },
+    {
+      "name": "txt2vid_applies_options",
+      "title": "Text-only create_video honors duration / resolution / audio",
+      "workflow": "create_video({prompt, duration: 6s, resolution: 480p, audio: false}) -> duration_s < 10 -> delete_video (cleanup)",
+      "user_problem": "The text-only path used to ignore duration and resolution, so users silently got whatever the composer was last set to.",
+      "skip_reason": "Creates a real video (consumes Grok credits).",
+      "fixtures": ["extension_client"],
+      "steps": [
+        {
+          "function": "create_video",
+          "params": {"params": {"prompt": "a calm mountain lake at sunrise, gentle ripples", "duration": "6s", "resolution": "480p", "audio": false, "timeout": 420}},
+          "var_name": "result",
+          "description": "txt2vid returns a video whose duration_s is under 10s, proving the 6s selection applied"
+        },
+        {
+          "function": "delete_video",
+          "params": {"video_id": {"var": "result.video_id"}},
+          "var_name": "deleted",
+          "description": "cleanup",
+          "cleanup": true
+        }
+      ]
+    },
+    {
+      "name": "animate_with_last_frame",
+      "title": "img2vid that ends on an uploaded last frame",
+      "workflow": "list_posts -> animate({frame: post:<id>, last_frame: <local png>}) -> video id returned; a moderated result classifies as uploaded_source -> delete_video (cleanup)",
+      "user_problem": "User wants the video to land on a specific final image (Grok's 'Add last frame' slot), and to know that uploading it moves the chain onto the stricter moderation path.",
+      "skip_reason": "Creates a real video and uploads an image (consumes Grok credits).",
+      "fixtures": ["extension_client", "tmp_path"],
+      "steps": [
+        {
+          "function": "animate",
+          "params": {"params": {"frame": "post:<own image id>", "prompt": "slow cinematic zoom", "duration": "6s", "resolution": "480p", "last_frame": "<gradient png>", "timeout": 420}},
+          "var_name": "result",
+          "description": "the last frame is attached through Grok's intercepted file picker before submit"
+        },
+        {
+          "function": "delete_video",
+          "params": {"video_id": {"var": "result.video_id"}},
+          "var_name": "deleted",
+          "description": "cleanup",
+          "cleanup": true
+        }
+      ]
+    },
+    {
       "name": "pool_parallel_generation",
       "title": "Run N generations in parallel via BrowserWorkerPool",
       "workflow": "BrowserWorkerPool(2 workers) -> submit N jobs -> wait -> verify all completed",

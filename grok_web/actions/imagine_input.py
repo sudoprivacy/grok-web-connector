@@ -16,10 +16,13 @@ from ai_dev_browser import cdp
 
 from ..exceptions import GrokAPIError
 from .composer_menu import (
+    ASPECT_ALIASES,
     ASPECT_TRIGGER_LABELS,
+    AUDIO_TOGGLE_LABELS,
     DURATION_TRIGGER_LABELS,
     RESOLUTION_TRIGGER_LABELS,
     select_menu_option,
+    toggle_switch,
 )
 
 logger = logging.getLogger(__name__)
@@ -332,18 +335,27 @@ async def set_video_options(
     resolution: str | None = None,
     duration: int | None = None,
     aspect_ratio: str | None = None,
+    audio: bool | None = None,
     delay: float = 1.0,
 ) -> None:
-    """Set video generation options (resolution, duration, aspect ratio).
+    """Set the home composer's video options (resolution, duration, aspect, audio).
 
-    Only sets options that are explicitly provided. Skips None values.
+    Only sets options that are explicitly provided. Skips None values. Every
+    provided value is applied and read back — Grok's composer REMEMBERS the last
+    choice, so "it's already the default" is not a safe assumption.
 
     Args:
         tab: browser Tab instance
-        resolution: "480p" or "720p"
-        duration: 6 or 10 (seconds)
-        aspect_ratio: e.g., "2:3", "16:9"
+        resolution: "480p", "720p" or "1080p" (whatever the menu offers)
+        duration: 6, 10 or 15 (seconds)
+        aspect_ratio: "2:3", "16:9", … or an alias ("portrait" / "landscape" /
+            "square" / "auto")
+        audio: True/False for the "Video audio" toggle; None leaves it alone
         delay: UI delay multiplier
+
+    Failure:
+        GrokAPIError (retryable=False) when Grok's menu doesn't offer a
+        requested value — the message lists what it does offer.
     """
     # 2026-09: resolution / duration / aspect ratio are composer MENU triggers
     # with a sticky choice (see actions.composer_menu). Older UIs used radios
@@ -360,6 +372,12 @@ async def set_video_options(
             await _click_radio(tab, label)
         await asyncio.sleep(0.3 * delay)
 
+    if audio is not None:
+        await toggle_switch(tab, AUDIO_TOGGLE_LABELS, audio, delay=delay)
+        await asyncio.sleep(0.2 * delay)
+
+    if aspect_ratio:
+        aspect_ratio = ASPECT_ALIASES.get(str(aspect_ratio).lower(), aspect_ratio)
     if aspect_ratio and await select_menu_option(
         tab, ASPECT_TRIGGER_LABELS, aspect_ratio, delay=delay
     ):

@@ -199,6 +199,34 @@ class TestExtensionChunkedRead:
         assert page.slice_calls > 1  # really chunked
         assert page.stash == {}  # page-side stash released
 
+    def test_evaluate_string_routes_every_page_read(self):
+        """v0.21.6: ONE wrapper decides chunked-vs-one-shot, so the download and
+        ref-upload paths survive the bridge cap too (a video's base64 is MBs)."""
+        page = _FakePage('{"ok": true, "b64": "AAAA"}')
+        c = _client()
+        c._tab = page
+        c._extension_mode = True
+        c._EXTENSION_EVAL_CHUNK_CHARS = 8
+
+        out = asyncio.run(c._evaluate_string("(async () => 'x')()"))
+
+        assert out == '{"ok": true, "b64": "AAAA"}'
+        assert page.slice_calls > 1  # sliced, not handed over in one message
+        assert page.stash == {}
+
+    def test_evaluate_string_is_one_shot_on_cdp(self):
+        calls: list[str] = []
+
+        class _Tab:
+            async def evaluate(self, js, **kwargs):
+                calls.append(js)
+                return '{"ok": true}'
+
+        c = _client()
+        c._tab = _Tab()
+        assert asyncio.run(c._evaluate_string("(async () => 'x')()")) == '{"ok": true}'
+        assert len(calls) == 1 and "__gwc_result_" not in calls[0]
+
     def test_cdp_transport_stays_one_shot(self):
         """The default CDP transport keeps its single evaluate (no stash/slices)."""
         calls: list[str] = []

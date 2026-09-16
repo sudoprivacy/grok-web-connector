@@ -90,14 +90,38 @@ PARAMS: dict[str, dict[str, Any]] = {
         "default": "video",
     },
     "resolution": {
-        "desc": "Video resolution: '480p', '720p'.",
+        "desc": (
+            "Video resolution: '480p', '720p', '1080p'. Grok's composer menu is "
+            "the source of truth — an unoffered value raises with the list it does offer."
+        ),
         "type": "str",
         "default": "720p",
     },
     "duration": {
-        "desc": "Video duration: '6s', '10s'.",
+        "desc": (
+            "Video duration: '6s', '10s', '15s' (video-extend offers '6s' / '10s'). "
+            "Grok's composer menu is the source of truth — an unoffered value raises "
+            "with the list it does offer."
+        ),
         "type": "str",
         "default": "10s",
+    },
+    "audio": {
+        "desc": (
+            "Generate the video with audio. Grok's composer defaults to on and "
+            "REMEMBERS the last choice, so this is applied on every call; pass "
+            "False for a silent video."
+        ),
+        "type": "bool",
+        "default": True,
+    },
+    "last_frame": {
+        "desc": (
+            "Local image path to END the video on (img2vid only): Grok's 'Add last "
+            "frame' slot. It is UPLOADED, which puts the generation on Grok's "
+            "stricter uploaded-photo moderation path (see is_root_user_uploaded)."
+        ),
+        "type": "str",
     },
     "aspect_ratio": {
         "desc": "Aspect ratio: '2:3', '3:2', '1:1', '9:16', '16:9', 'portrait', 'landscape', 'square'.",
@@ -124,7 +148,11 @@ PARAMS: dict[str, dict[str, Any]] = {
         "default": 300,
     },
     "wait_for_video": {
-        "desc": "Wait for video element to load (txt2vid only).",
+        "desc": (
+            "DEPRECATED (v0.21.6, txt2vid only): Grok streams the video inline and the "
+            "stream is where video_id comes from, so the call always waits for it. "
+            "Passing False only logs a warning."
+        ),
         "type": "bool",
         "default": True,
     },
@@ -422,6 +450,8 @@ VIDEO_KEYS = [
     "wait_for_video",
     "verify_final",
     "preserve_source_favorite_state",
+    "audio",
+    "last_frame",
 ]
 
 # Keys accepted by extend_video() — keyword args rather than a dict, but
@@ -475,6 +505,8 @@ ANIMATE_IMAGE_KEYS = [
     "timeout",
     "wait_for_video",
     "verify_final",
+    "audio",
+    "last_frame",
 ]
 
 REFERENCE_VIDEO_KEYS = [
@@ -484,6 +516,7 @@ REFERENCE_VIDEO_KEYS = [
     "duration",
     "aspect_ratio",
     "timeout",
+    "audio",
 ]
 
 EDIT_KEYS = [
