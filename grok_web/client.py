@@ -3054,6 +3054,12 @@ class GrokClient(ResponseParser):
         whose ``<img>`` src references ``post_id``. Thumbnails encode
         their post_id in the media URL so matching is reliable.
 
+        Returns only once the page is ACTIONABLE (v0.21.7): every exit waits
+        for the post's action buttons to render, so you don't need a sleep
+        before :meth:`generate_video_from_current`, :meth:`extend_current` or
+        any ``_click_inline_post_button`` call. Previously it returned as soon
+        as the URL matched, and callers clicked into an empty DOM.
+
         Compose this with :meth:`extend_current`,
         :meth:`generate_video_from_current`, :meth:`edit_current` to
         build end-to-end flows where the target post is explicit.
@@ -3133,6 +3139,7 @@ class GrokClient(ResponseParser):
         # root nodes / chain tails where Grok doesn't redirect.
         current_url = await self._tab.evaluate("location.href")
         if post_id in str(current_url):
+            await self._wait_for_post_actions(timeout)
             return
 
         # Redirect path: Grok's SPA jumped us to a descendant. The
@@ -3180,6 +3187,7 @@ class GrokClient(ResponseParser):
                 # <img>/<video> should reference it. Accept either.
                 current_url = await self._tab.evaluate("location.href")
                 if post_id in str(current_url):
+                    await self._wait_for_post_actions(timeout)
                     return
                 landed = await self._tab.evaluate(
                     r"""
@@ -3199,6 +3207,7 @@ class GrokClient(ResponseParser):
                     """.replace("__POST_ID__", post_id)
                 )
                 if landed:
+                    await self._wait_for_post_actions(timeout)
                     return
             # Not yet. Retry the loop (sidebar may still be hydrating).
             await asyncio.sleep(0.5)
@@ -3209,6 +3218,45 @@ class GrokClient(ResponseParser):
             "the post may not be part of a chain Grok renders in the "
             "left column (orphan, deleted, or different account)."
         )
+
+    async def _wait_for_post_actions(self, timeout: float = 6.0) -> bool:
+        """Wait until the post page's action buttons are actually rendered.
+
+        ``select_post`` used to return as soon as the URL matched, so callers
+        clicked into an empty DOM and got "Inline post button not found …
+        Visible inline labels: []" (hit three ways: a last-frame probe and two
+        live test steps). Poll for a visible action button that BOTH post types
+        render — image posts show Share / Download / More options next to Make
+        Video, video posts next to Regenerate / Extend / Upscale.
+
+        Non-fatal: returns False on timeout (some pages legitimately render a
+        reduced action set) so callers still get their own, clearer error.
+        """
+        import asyncio
+        import json as _json
+
+        labels = _json.dumps(["Share", "分享", "Download", "下载", "More options", "更多选项"])
+        js = (
+            "((labels) => [...document.querySelectorAll('button')].some(b => {"
+            "  const r = b.getBoundingClientRect();"
+            "  if (!(r.width > 0 && r.height > 0)) return false;"
+            "  return labels.includes((b.getAttribute('aria-label') || '').trim());"
+            f"}}))({labels})"
+        )
+        deadline = asyncio.get_event_loop().time() + timeout
+        while asyncio.get_event_loop().time() < deadline:
+            try:
+                if await self._tab.evaluate(js):
+                    return True
+            except Exception:  # noqa: BLE001 — readiness probe is best-effort
+                pass
+            await asyncio.sleep(0.25)
+        logger.debug(
+            "[select_post] post actions still not rendered after %.1fs; "
+            "continuing (the caller's own error will be clearer)",
+            timeout,
+        )
+        return False
 
     # =========================================================================
     # Post-page UI Operations (2026-06 inline-button era)
@@ -4216,7 +4264,8 @@ class GrokClient(ResponseParser):
         stricter uploaded-photo path, so don't retry it. Extending a batch?
         Drop videos whose ``is_root_user_uploaded`` is True first (from
         :meth:`list_posts` / :meth:`get_post_details` — the flag is per post,
-        so read it on the VIDEO, not its source image).
+        so read it on the VIDEO, not its source image). No ``audio`` knob here:
+        the extend overlay has no audio toggle (passing one warns).
 
         Canonical shape (v0.19.0+) — dict-style, matching create_video /
         create_image / edit_image::
@@ -6351,7 +6400,11 @@ class GrokClient(ResponseParser):
         follow-up call. Animating a batch? Drop frames whose
         ``is_root_user_uploaded`` is True first (from :meth:`list_posts` /
         :meth:`get_post_details`): they run on Grok's stricter uploaded-photo
-        moderation.
+        moderation. ``last_frame`` puts you on that same strict path by
+        definition — the image is UPLOADED, so expect
+        ``moderation_kind == "uploaded_source"`` on anything borderline. The
+        output's aspect follows the source frame; there is no aspect control on
+        this composer (see :meth:`create_video` for txt2vid aspect).
 
         Args:
             params: Dict with keys from ANIMATE_IMAGE_KEYS (see grok_web.schema).
@@ -6380,6 +6433,10 @@ class GrokClient(ResponseParser):
               unlikely to help. See :meth:`can_animate` to check upfront.
             * Returned ``moderation_kind == "uploaded_source"`` → don't retry
               this frame; ``"standard"`` → a retry or reworded prompt can pass.
+            * Requested ``duration`` / ``resolution`` not offered by Grok's
+              composer menu → GrokAPIError (retryable=False) listing what is.
+            * ``last_frame`` on a composer with no "Add last frame" slot, or the
+              upload not landing → GrokAPIError (retryable=False).
 
         Examples:
             await client.animate({
@@ -6423,6 +6480,8 @@ class GrokClient(ResponseParser):
         across videos. Grok consumes References ONLY in video gen — there is
         no reference->image path (for image-from-image use :meth:`img2img`).
         Returns a VideoGenerationResult — branch on its ``moderation_kind``.
+        No ``last_frame`` here: that slot exists only on the post-page img2vid
+        composer (passing one warns).
 
         Args:
             params: Dict with keys from REFERENCE_VIDEO_KEYS (see grok_web.schema).
@@ -8858,6 +8917,16 @@ class GrokClient(ResponseParser):
                     )
                     self._favorite_pollution_hinted = True
                 await self.select_post({"post_id": post_id})
+                if "aspect_ratio" in params:
+                    # Say it rather than dropping it: img2vid has no aspect
+                    # control (the post page's is an IMAGE edit), so the output
+                    # follows the source frame.
+                    logger.warning(
+                        "create_video (img2vid): aspect_ratio is not applied — this "
+                        "composer has no aspect control and the video follows the "
+                        "source frame's aspect. Crop/re-frame the source image first, "
+                        "or use txt2vid where the composer does offer it."
+                    )
                 result = await self.generate_video_from_current(
                     source_post_id=post_id,
                     preset=preset,
@@ -8865,7 +8934,6 @@ class GrokClient(ResponseParser):
                     adjustment_prompt=prompt if prompt else None,
                     duration=duration,
                     resolution=resolution,
-                    aspect_ratio=aspect_ratio,
                     audio=audio,
                     last_frame=last_frame,
                 )
@@ -9036,7 +9104,6 @@ class GrokClient(ResponseParser):
         adjustment_prompt: str | None = None,
         duration: int = 10,
         resolution: str = "720p",
-        aspect_ratio: str = "2:3",
         audio: bool | None = None,
         last_frame: str | None = None,
         thumbnail_index: int | None = None,
@@ -9058,7 +9125,7 @@ class GrokClient(ResponseParser):
         * ``preset='normal'`` + no prompt + default settings → clicks
           快速动画化 (fast path, no composer step).
         * Otherwise → clicks 添加提示 to open the composer, sets
-          duration / resolution / aspect via inline buttons, fills
+          duration / resolution / audio via the composer menus, fills
           prompt if given, clicks 生成视频.
 
         Does NOT navigate. Caller is responsible for selecting the
@@ -9086,11 +9153,8 @@ class GrokClient(ResponseParser):
             last_frame: Local image path to end the video on. It is
                 UPLOADED — the generation then runs on Grok's stricter
                 uploaded-photo moderation path.
-            aspect_ratio: One of ``"3:2"`` / ``"1:1"`` / ``"9:16"`` /
-                ``"16:9"``. ``"2:3"`` (the pre-2026-06 default) is
-                NOT in the new submenu — passing it leaves Grok on
-                its own default. Other unrecognised values log a
-                warning and fall through.
+            (no aspect parameter: this composer has none and the output
+                follows the source frame — see the note in the body.)
             thumbnail_index: If the source has multiple images, pick
                 one by index before generating.
 
@@ -9153,14 +9217,13 @@ class GrokClient(ResponseParser):
             )
             preset_str = "normal"
 
-        # Settings worth taking the composer (添加提示) path for. The
-        # default 2:3 aspect is intentionally treated as "no change"
-        # because it isn't in the new submenu anyway.
+        # Settings worth taking the composer (添加提示) path for.
         non_default_settings = (
             adjustment_prompt is not None
             or duration != 10
             or resolution != "720p"
-            or (aspect_ratio and aspect_ratio not in ("2:3", ""))
+            or audio is not None
+            or bool(last_frame)
         )
 
         if preset_str == "spicy":
@@ -9200,7 +9263,7 @@ class GrokClient(ResponseParser):
             await self._click_menuitem(*submenu)
 
             if use_composer:
-                # 3. Composer mounted — set duration / resolution / aspect
+                # 3. Composer mounted — set duration / resolution / audio
                 # / prompt + click the composer's generate button.
                 await asyncio.sleep(1.5 * self._ui_delay)
 
@@ -9239,22 +9302,12 @@ class GrokClient(ResponseParser):
                         )
                     await asyncio.sleep(0.3 * self._ui_delay)
 
-                # Aspect ratio via 宽高比 submenu.
-                if aspect_ratio and aspect_ratio not in ("", "2:3"):
-                    valid_aspects = ("3:2", "1:1", "9:16", "16:9")
-                    if aspect_ratio not in valid_aspects:
-                        logger.warning(
-                            f"aspect_ratio={aspect_ratio!r} not in "
-                            f"{valid_aspects} (2026-06 post-page submenu "
-                            "options); leaving Grok default."
-                        )
-                    else:
-                        await self._click_inline_post_button(
-                            "宽高比", "Aspect Ratio", "Aspect ratio"
-                        )
-                        await asyncio.sleep(0.5 * self._ui_delay)
-                        await self._click_menuitem(aspect_ratio)
-                        await asyncio.sleep(0.3 * self._ui_delay)
+                # No aspect control here: this composer has none, and the post
+                # page's sidebar "Aspect Ratio" is an IMAGE edit (its items read
+                # "3:2 Photo Print" … "5:2 Banner", it sits with Crop / Colors /
+                # Remove Background, and it is absent on video posts). Clicking
+                # it from a video call re-framed the user's stored image.
+                # img2vid output follows the source frame.
 
                 # Prompt — robust fill (focus-emul + selection-pinned) so it
                 # lands on a BACKGROUNDED tab (extension transport) and the

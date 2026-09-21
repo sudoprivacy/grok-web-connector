@@ -84,11 +84,6 @@ PARAMS: dict[str, dict[str, Any]] = {
         "desc": "Text prompt. Use @1, @2... to reference images by position in 'images' list.",
         "type": "str",
     },
-    "mode": {
-        "desc": "Generation mode: 'image' or 'video'.",
-        "type": "str",
-        "default": "video",
-    },
     "resolution": {
         "desc": (
             "Video resolution: '480p', '720p', '1080p'. Grok's composer menu is "
@@ -124,7 +119,13 @@ PARAMS: dict[str, dict[str, Any]] = {
         "type": "str",
     },
     "aspect_ratio": {
-        "desc": "Aspect ratio: '2:3', '3:2', '1:1', '9:16', '16:9', 'portrait', 'landscape', 'square'.",
+        "desc": (
+            "Aspect ratio, or an alias ('portrait' / 'landscape' / 'square' / 'auto'). "
+            "The offered set is PER COMPOSER and Grok's menu is the source of truth — "
+            "an unoffered value raises with the list it does offer (home composer, "
+            "2026-09: Auto / 2:3 / 3:2 / 1:1 / 9:16 / 16:9). NOT available on img2vid: "
+            "that video follows its source frame."
+        ),
         "type": "str",
         "default": "2:3",
     },
@@ -440,7 +441,6 @@ PARAMS: dict[str, dict[str, Any]] = {
 VIDEO_KEYS = [
     "images",
     "prompt",
-    "mode",
     "resolution",
     "duration",
     "aspect_ratio",
@@ -500,7 +500,6 @@ ANIMATE_IMAGE_KEYS = [
     "prompt",
     "resolution",
     "duration",
-    "aspect_ratio",
     "preset",
     "timeout",
     "wait_for_video",

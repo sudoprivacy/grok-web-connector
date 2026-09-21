@@ -179,6 +179,121 @@ class TestVideoOptionsReachEveryPath:
         assert "moderated=False" not in code
         assert "target.url" not in code
 
+    def test_img2vid_aspect_ratio_warns_instead_of_reframing_the_image(self, caplog):
+        """v0.21.7: img2vid has no aspect control, and the post page's one is an
+        IMAGE edit — passing aspect_ratio must warn and must never reach the
+        composer (it used to re-frame the user's stored image)."""
+        import logging as _logging
+
+        c = GrokClient.__new__(GrokClient)
+        c._favorite_pollution_hinted = True
+        c.select_post = AsyncMock()
+        c.get_post_details = AsyncMock(return_value=PostDetails(id="v", mode="unknown"))
+        c.generate_video_from_current = AsyncMock(
+            return_value=VideoGenerationResult(video_id="v", parent_post_id="p", duration_s=6)
+        )
+        with caplog.at_level(_logging.WARNING):
+            asyncio.run(
+                c.create_video(
+                    {"images": ["post:p1"], "prompt": "zoom", "aspect_ratio": "16:9"},
+                    _internal=True,
+                )
+            )
+        assert "aspect_ratio is not applied" in caplog.text
+        assert "aspect_ratio" not in c.generate_video_from_current.await_args.kwargs
+
+    def test_select_post_waits_for_an_actionable_page(self):
+        """v0.21.7: select_post returned as soon as the URL matched, so callers
+        clicked an empty DOM ("Visible inline labels: []"). Every exit now waits
+        for the action buttons."""
+        import inspect
+
+        src = inspect.getsource(GrokClient.select_post)
+        code = " ".join(
+            line.split("#")[0] for line in src.splitlines() if not line.strip().startswith("#")
+        )
+        assert code.count("_wait_for_post_actions") == 3, "all three exits must wait"
+
+    def test_post_actions_wait_is_non_fatal(self):
+        """Some pages render a reduced action set — the probe must not raise,
+        so the caller's own error stays the clearer one."""
+
+        class _Tab:
+            def __init__(self):
+                self.calls = 0
+
+            async def evaluate(self, js, **kwargs):
+                self.calls += 1
+                return False
+
+        c = GrokClient.__new__(GrokClient)
+        c._tab = _Tab()
+        assert asyncio.run(c._wait_for_post_actions(timeout=0.4)) is False
+        assert c._tab.calls > 0
+
+    def test_post_actions_wait_returns_once_rendered(self):
+        class _Tab:
+            def __init__(self):
+                self.calls = 0
+
+            async def evaluate(self, js, **kwargs):
+                self.calls += 1
+                return self.calls >= 2  # not ready, then ready
+
+        c = GrokClient.__new__(GrokClient)
+        c._tab = _Tab()
+        assert asyncio.run(c._wait_for_post_actions(timeout=5)) is True
+        assert c._tab.calls == 2
+
+    def test_no_inert_mode_param(self):
+        """v0.21.7: `mode` was accepted by create_video and never read — every
+        `mode` in the codebase is Grok's RESPONSE field. Gone, so it warns as
+        unknown instead of pretending to switch anything."""
+        from grok_web.schema import PARAMS, VIDEO_KEYS
+
+        assert "mode" not in VIDEO_KEYS
+        assert "mode" not in PARAMS
+
+    def test_img2vid_never_drives_the_image_aspect_control(self):
+        """v0.21.7: the post page's sidebar 'Aspect Ratio' is an IMAGE edit
+        (items read '3:2 Photo Print' … '5:2 Banner', it sits with Crop /
+        Colors / Remove Background, and it is absent on video posts). Driving it
+        from a video param would silently re-frame the user's stored image."""
+        import inspect
+
+        src = inspect.getsource(GrokClient.generate_video_from_current)
+        assert "宽高比" not in src, "img2vid must not click the image aspect control"
+        assert "valid_aspects" not in src, "stale aspect allow-list must be gone"
+        assert (
+            "aspect_ratio"
+            not in inspect.signature(GrokClient.generate_video_from_current).parameters
+        )
+
+    def test_animate_rejects_aspect_ratio(self):
+        """img2vid output follows the source frame — the param can't work here,
+        so it must not be advertised."""
+        from grok_web.schema import ANIMATE_IMAGE_KEYS, VIDEO_KEYS
+
+        assert "aspect_ratio" not in ANIMATE_IMAGE_KEYS
+        assert "aspect_ratio" in VIDEO_KEYS  # txt2vid / upload2vid still use it
+
+    @pytest.mark.parametrize(
+        ("name", "needle"),
+        [
+            ("animate", "last_frame"),
+            ("extend_video", "audio"),
+            ("reference_video", "last_frame"),
+        ],
+    )
+    def test_sibling_capability_asymmetry_is_stated(self, name, needle):
+        """Rule 4a: say up front which knob a sibling does NOT have."""
+        assert needle in _opening(getattr(GrokClient, name))
+
+    def test_animate_documents_new_failure_paths(self):
+        doc = inspect.getdoc(GrokClient.animate) or ""
+        failure = doc.split("Failure:")[1]
+        assert "not offered" in failure and "last_frame" in failure
+
     def test_menu_is_the_source_of_truth_for_values(self):
         """15s / 1080p exist in Grok's 2026-09 menus: the connector must not
         normalise an unknown value away — select_menu_option raises with the

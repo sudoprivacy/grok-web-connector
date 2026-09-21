@@ -365,7 +365,9 @@ async def test_composer_option_menus_roundtrip(extension_client):
         pytest.skip("need an own image and an own video post in favorites")
 
     async with CDPMonitor(t, "/app-chat/conversations/", method="POST") as monitor:
-        # 1. Post composer (img2vid with settings).
+        # 1. Post composer (img2vid with settings). No sleep here on purpose:
+        # select_post must return an ACTIONABLE page (v0.21.7), so this also
+        # guards that guarantee.
         await c.select_post({"post_id": image.id})
         await c._click_inline_post_button("制作视频", "Make Video")
         await asyncio.sleep(1.2)
