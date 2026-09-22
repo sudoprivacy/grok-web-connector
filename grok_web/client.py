@@ -3219,6 +3219,145 @@ class GrokClient(ResponseParser):
             "left column (orphan, deleted, or different account)."
         )
 
+    async def _submit_hit_test(self) -> dict:
+        """Click 提交 / Submit with REAL CDP mouse, but hit-test the point first.
+
+        That button rejects JS-synthesised clicks (it checks isTrusted), so the
+        click has to be coordinate-based — which means anything painted over
+        those coords eats it silently, and the caller only finds out 30s later.
+        Grok keeps shipping onboarding popups ("Text Edit BETA", Sep 2026) that
+        appear DURING interaction, so a setup-time overlay kill can't cover them.
+
+        Order: hit-test the centre → if blocked, dismiss the covering dialog via
+        its own close control (never a primary action like "Try it", which would
+        turn the feature on) → re-test → if the button is only partly covered,
+        pick an uncovered point inside it → click.
+
+        Returns a diagnostic dict (``blocker`` / ``dismissed`` / ``point``) that
+        the caller folds into its no-frames error, so a future rollout surfaces
+        as evidence instead of a guess.
+
+        Failure:
+            * Submit button absent → GrokAPIError (retryable=False).
+            * Still covered after dismissal → GrokAPIError (retryable=False)
+              naming the blocking element; dismiss it in the UI, or report the
+              selector so it can be added.
+        """
+        import asyncio
+        import json as _json
+
+        from ai_dev_browser import cdp
+
+        probe = await self._tab.evaluate(
+            r"""
+            JSON.stringify((() => {
+              // Locale-robust: automation profile renders '提交', the user's
+              // real (English) profile renders 'Submit'; both are type=submit.
+              const b = document.querySelector('button[aria-label="提交"]')
+                     || document.querySelector('button[aria-label="Submit"]')
+                     || document.querySelector('button[type="submit"]');
+              if (!b) return {found: false};
+              const describe = el => el ? {
+                tag: el.tagName, aria: el.getAttribute('aria-label'),
+                z: getComputedStyle(el).zIndex,
+                text: (el.innerText || '').trim().slice(0, 80)} : null;
+              const mine = el => el === b || b.contains(el) || (el && el.contains(b));
+              const freePoint = () => {
+                const r = b.getBoundingClientRect();
+                // centre first, then a grid inside the button (partial cover)
+                const xs = [0.5, 0.3, 0.7, 0.5, 0.5], ys = [0.5, 0.5, 0.5, 0.3, 0.7];
+                for (let i = 0; i < xs.length; i++) {
+                  const x = r.x + r.width * xs[i], y = r.y + r.height * ys[i];
+                  if (mine(document.elementFromPoint(x, y)))
+                    return {x: Math.round(x), y: Math.round(y)};
+                }
+                return null;
+              };
+              let point = freePoint();
+              if (point) return {found: true, point, blocker: null, dismissed: false};
+
+              const r0 = b.getBoundingClientRect();
+              const top = document.elementFromPoint(r0.x + r0.width / 2, r0.y + r0.height / 2);
+              const blocker = describe(top);
+              // Dismiss ONLY via a close control, never a primary action.
+              const dialog = top && top.closest('[role=dialog],[role=alertdialog]');
+              let dismissed = false;
+              if (dialog) {
+                const closer = [...dialog.querySelectorAll('button')].find(x => {
+                  const al = (x.getAttribute('aria-label') || '').trim().toLowerCase();
+                  const tx = (x.innerText || '').trim();
+                  return /close|dismiss|关闭|取消/.test(al) || tx === '×' || tx === '✕' || tx === 'X';
+                });
+                if (closer) { closer.click(); dismissed = true; }
+              }
+              return {found: true, point: null, blocker, dismissed, retry: true};
+            })())
+            """
+        )
+        result = _json.loads(probe) if isinstance(probe, str) else (probe or {})
+        if not result.get("found"):
+            raise GrokAPIError("Could not find 提交/Submit submit button", retryable=False)
+        if result.get("retry"):
+            await asyncio.sleep(0.6 * self._ui_delay)
+            again = await self._tab.evaluate(
+                r"""
+                JSON.stringify((() => {
+                  const b = document.querySelector('button[aria-label="提交"]')
+                         || document.querySelector('button[aria-label="Submit"]')
+                         || document.querySelector('button[type="submit"]');
+                  if (!b) return {found: false};
+                  const r = b.getBoundingClientRect();
+                  const mine = el => el === b || b.contains(el) || (el && el.contains(b));
+                  const xs = [0.5, 0.3, 0.7, 0.5, 0.5], ys = [0.5, 0.5, 0.5, 0.3, 0.7];
+                  for (let i = 0; i < xs.length; i++) {
+                    const x = r.x + r.width * xs[i], y = r.y + r.height * ys[i];
+                    if (mine(document.elementFromPoint(x, y)))
+                      return {found: true, point: {x: Math.round(x), y: Math.round(y)}};
+                  }
+                  return {found: true, point: null};
+                })())
+                """
+            )
+            again = _json.loads(again) if isinstance(again, str) else (again or {})
+            result["point"] = again.get("point")
+
+        if not result.get("point"):
+            blocker = result.get("blocker") or {}
+            raise GrokAPIError(
+                "create_image: the 提交/Submit button is covered by another "
+                f"element, so a real mouse click can't reach it: {blocker!r}. "
+                "The connector already tried to dismiss it via its close "
+                "control. Dismiss it once in the UI, or report this element so "
+                "the dismissal can learn it.",
+                retryable=False,
+            )
+        if result.get("blocker"):
+            logger.warning(
+                "[create_image] submit was covered by %r; %s and clicked at %r",
+                result["blocker"],
+                "dismissed the dialog" if result.get("dismissed") else "found a free point",
+                result["point"],
+            )
+
+        point = result["point"]
+        for _ev, _btn, _cc in [
+            ("mouseMoved", cdp.input_.MouseButton.NONE, 0),
+            ("mousePressed", cdp.input_.MouseButton.LEFT, 1),
+            ("mouseReleased", cdp.input_.MouseButton.LEFT, 1),
+        ]:
+            await self._tab.send(
+                cdp.input_.dispatch_mouse_event(
+                    type_=_ev,
+                    x=float(point["x"]),
+                    y=float(point["y"]),
+                    button=_btn,
+                    click_count=_cc,
+                    pointer_type="mouse",
+                )
+            )
+            await asyncio.sleep(0.05)
+        return result
+
     async def _wait_for_post_actions(self, timeout: float = 6.0) -> bool:
         """Wait until the post page's action buttons are actually rendered.
 
@@ -7224,41 +7363,7 @@ class GrokClient(ResponseParser):
         # handler rejects JS-synthesised PointerEvents (checks
         # isTrusted / tracks native pointer state) but responds to
         # Input.dispatchMouseEvent immediately.
-        submit_rect = await self._tab.evaluate(
-            r"""
-            JSON.stringify((() => {
-                // Locale-robust: automation profile renders '提交', the user's
-                // real (English) profile renders 'Submit'; both are type=submit.
-                const b = document.querySelector('button[aria-label="提交"]')
-                       || document.querySelector('button[aria-label="Submit"]')
-                       || document.querySelector('button[type="submit"]');
-                if (!b) return null;
-                const r = b.getBoundingClientRect();
-                return {x: Math.round(r.x + r.width/2), y: Math.round(r.y + r.height/2)};
-            })())
-            """
-        )
-        import json as _json
-
-        sr = _json.loads(submit_rect) if isinstance(submit_rect, str) else submit_rect
-        if not sr:
-            raise GrokAPIError("Could not find 提交/Submit submit button")
-        for _ev, _btn, _cc in [
-            ("mouseMoved", cdp.input_.MouseButton.NONE, 0),
-            ("mousePressed", cdp.input_.MouseButton.LEFT, 1),
-            ("mouseReleased", cdp.input_.MouseButton.LEFT, 1),
-        ]:
-            await self._tab.send(
-                cdp.input_.dispatch_mouse_event(
-                    type_=_ev,
-                    x=float(sr["x"]),
-                    y=float(sr["y"]),
-                    button=_btn,
-                    click_count=_cc,
-                    pointer_type="mouse",
-                )
-            )
-            await asyncio.sleep(0.05)
+        submit_probe = await self._submit_hit_test()
 
         # Step 5b: Fail-fast if no WS frames arrive shortly after submit.
         #
@@ -7324,14 +7429,14 @@ class GrokClient(ResponseParser):
                 f"create_image: submit click fired but no WebSocket "
                 f"generation frames received within {wait_first}s, "
                 f"AND the submit button is still enabled with no "
-                f"banner/dialog text indicating throttle. Most likely "
-                f"cause: an overlay (cookie banner, auth modal, "
-                f"high-z-index dialog) intercepted the click via "
-                f"hit-test. The connector auto-kills Grok's OneTrust "
-                f"banner on __aenter__, so if you see this there's a "
-                f"new overlay — inspect the tab for [role='dialog'] "
-                f"or high-z-index elements covering the 提交 button "
-                f"coords."
+                f"banner/dialog text indicating throttle. Hit-test at click "
+                f"time: {submit_probe.get('blocker') or 'nothing covering the button'}"
+                f"{' (a dialog was dismissed first)' if submit_probe.get('dismissed') else ''}"
+                f", clicked at {submit_probe.get('point')}. So the click DID "
+                f"reach the button — this is not an overlay. Look for a "
+                f"server-side rejection (prompt moderated pre-flight), a "
+                f"WebSocket that never opened, or a Grok-side stall; retrying "
+                f"on a fresh client usually clears the last two."
             )
 
         # Step 6: Wait for the initial batch to finish. Batch size is

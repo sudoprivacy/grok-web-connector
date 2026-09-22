@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -201,6 +202,109 @@ class TestVideoOptionsReachEveryPath:
             )
         assert "aspect_ratio is not applied" in caplog.text
         assert "aspect_ratio" not in c.generate_video_from_current.await_args.kwargs
+
+    def test_submit_hit_test_clicks_the_free_point(self):
+        """v0.21.8: create_image clicks submit with real CDP mouse (the button
+        rejects JS clicks), so the point is hit-tested first."""
+        sent: list = []
+
+        class _Tab:
+            async def evaluate(self, js, **kwargs):
+                return json.dumps({"found": True, "point": {"x": 100, "y": 200}, "blocker": None})
+
+            async def send(self, cmd):
+                sent.append(cmd)
+
+        c = GrokClient.__new__(GrokClient)
+        c._tab = _Tab()
+        c._ui_delay = 0
+        out = asyncio.run(c._submit_hit_test())
+        assert out["point"] == {"x": 100, "y": 200}
+        assert len(sent) == 3  # move, press, release
+
+    def test_submit_hit_test_dismisses_a_covering_dialog(self):
+        """An onboarding popup over the button is dismissed via its close
+        control, then the freed point is clicked."""
+        sent: list = []
+
+        class _Tab:
+            def __init__(self):
+                self.calls = 0
+
+            async def evaluate(self, js, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return json.dumps(
+                        {
+                            "found": True,
+                            "point": None,
+                            "blocker": {"tag": "DIV", "text": "Text Edit BETA", "z": "60"},
+                            "dismissed": True,
+                            "retry": True,
+                        }
+                    )
+                return json.dumps({"found": True, "point": {"x": 10, "y": 20}})
+
+            async def send(self, cmd):
+                sent.append(cmd)
+
+        c = GrokClient.__new__(GrokClient)
+        c._tab = _Tab()
+        c._ui_delay = 0
+        out = asyncio.run(c._submit_hit_test())
+        assert out["dismissed"] is True and out["point"] == {"x": 10, "y": 20}
+        assert len(sent) == 3
+
+    def test_submit_hit_test_raises_naming_the_blocker(self):
+        """Still covered after dismissal → fail immediately with the element,
+        instead of hanging 30s on a guess."""
+
+        class _Tab:
+            async def evaluate(self, js, **kwargs):
+                return json.dumps(
+                    {
+                        "found": True,
+                        "point": None,
+                        "blocker": {"tag": "DIV", "text": "Text Edit BETA"},
+                        "dismissed": False,
+                        "retry": True,
+                    }
+                )
+
+            async def send(self, cmd):  # pragma: no cover - must not be reached
+                raise AssertionError("must not click while covered")
+
+        c = GrokClient.__new__(GrokClient)
+        c._tab = _Tab()
+        c._ui_delay = 0
+        with pytest.raises(GrokAPIError, match="Text Edit BETA") as exc:
+            asyncio.run(c._submit_hit_test())
+        assert exc.value.retryable is False
+
+    def test_submit_hit_test_missing_button(self):
+        class _Tab:
+            async def evaluate(self, js, **kwargs):
+                return json.dumps({"found": False})
+
+            async def send(self, cmd):  # pragma: no cover
+                raise AssertionError("no button, no click")
+
+        c = GrokClient.__new__(GrokClient)
+        c._tab = _Tab()
+        c._ui_delay = 0
+        with pytest.raises(GrokAPIError, match="Could not find"):
+            asyncio.run(c._submit_hit_test())
+
+    def test_no_frames_error_reports_evidence_not_a_guess(self):
+        """The old message blamed an overlay and pointed at the __aenter__
+        OneTrust kill — misleading, since these popups appear mid-session."""
+        import inspect
+
+        src = inspect.getsource(GrokClient.create_image)
+        # NB: assert on a phrase that lives in ONE literal — the message is
+        # built from adjacent f-strings, so longer phrases span line breaks.
+        assert "Hit-test at click" in src
+        assert "OneTrust" not in src
 
     def test_select_post_waits_for_an_actionable_page(self):
         """v0.21.7: select_post returned as soon as the URL matched, so callers
