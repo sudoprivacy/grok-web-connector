@@ -653,7 +653,7 @@ class TestCreateImageModLayerInstrumentation:
         assert "submit_ts_ns" in src, (
             "create_image must anchor a submit timestamp for the attempts_trace latency measurement"
         )
-        assert "perf_counter_ns" in src, (
+        assert "perf_counter_ns" in inspect.getsource(GrokClient._submit_image_and_wait), (
             "must use perf_counter_ns (monotonic, NTP-safe) — wall "
             "clock time.time() breaks under clock adjustments"
         )

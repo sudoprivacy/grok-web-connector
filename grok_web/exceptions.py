@@ -142,11 +142,13 @@ class GrokQuotaExceededError(GrokRateLimitError):
 
     Distinct from :class:`GrokRateLimitError` (transient throttle) —
     quota errors mean this account is done generating until the next
-    reset window (typically 24 hours). Do NOT retry on a backoff loop;
+    reset window or credits are replenished. Do NOT retry on a backoff loop;
     stop the run and wait for the quota cycle (``retryable = False``).
 
     Detection: UI banners matching patterns like "今日生成已达上限",
-    "daily limit", "quota exceeded".
+    "daily limit", "quota exceeded", or an image-generation server error
+    reporting exhausted media generation credits. Stop the account's batch
+    until credits reset or are replenished; the reset interval is account-specific.
 
     Inherits from :class:`GrokRateLimitError` so code that catches the
     parent still handles this; catch :class:`GrokQuotaExceededError`
@@ -156,7 +158,7 @@ class GrokQuotaExceededError(GrokRateLimitError):
         try:
             result = await client.extend_video(...)
         except GrokQuotaExceededError:
-            # Hard stop — retrying won't help for ~24h
+            # Hard stop until the account has credits again
             logger.error("Quota exceeded; aborting batch")
             return
         except GrokRateLimitError:

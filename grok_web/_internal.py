@@ -9,11 +9,17 @@ Contains:
 Do not import from this module directly. Use the public API from grok_web instead.
 """
 
+import json
 import re
 from datetime import datetime
 from typing import Any
 
-from .exceptions import GrokAPIError, GrokModerationError, GrokRateLimitError
+from .exceptions import (
+    GrokAPIError,
+    GrokModerationError,
+    GrokQuotaExceededError,
+    GrokRateLimitError,
+)
 from .models import (
     MODE_IMG2VID,
     MODE_TXT2VID,
@@ -26,9 +32,67 @@ from .models import (
     VideoMatchResult,
 )
 
+
+def parse_generation_error(body: str) -> GrokAPIError | None:
+    """Read explicit errors in a generation POST's JSON/NDJSON response.
+
+    Inspect error envelopes only: prompts, echoed user messages and model
+    prose may mention credits without reporting a failed generation. Preserve
+    unknown server errors without guessing whether they are retryable.
+    """
+    messages: list[str] = []
+    try:
+        rows = [json.loads(body)]
+    except ValueError:
+        rows = []
+        for line in body.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    for payload in rows:
+        if not isinstance(payload, dict):
+            continue
+        result = payload.get("result")
+        response = result.get("response") if isinstance(result, dict) else None
+        for envelope in (payload, result, response):
+            if not isinstance(envelope, dict):
+                continue
+            errors = [envelope.get("error")]
+            model = envelope.get("modelResponse")
+            metadata = model.get("metadata") if isinstance(model, dict) else None
+            if isinstance(metadata, dict) and isinstance(metadata.get("stream_errors"), list):
+                errors.extend(metadata["stream_errors"])
+            for error in errors:
+                message = error.get("message") if isinstance(error, dict) else error
+                if isinstance(message, str) and message.strip() and message not in messages:
+                    messages.append(message)
+
+    for message in messages:
+        if re.search(
+            r"(?:used\s+up|out\s+of|insufficient|exhausted|no\s+remaining)\b.{0,60}\bcredits\b"
+            r"|\bcredits\b.{0,40}\b(?:exhausted|used\s+up|depleted)\b"
+            r"|\bquota\b.{0,40}\b(?:exceeded|exhausted)\b",
+            message,
+            re.IGNORECASE,
+        ):
+            return GrokQuotaExceededError(
+                f"Grok rejected image generation: {message} "
+                "Stop this account's generation batch until its credits reset or are replenished."
+            )
+    if messages:
+        return GrokAPIError(
+            f"Grok rejected image generation: {messages[0]} "
+            "The server returned an error before image jobs arrived; "
+            "retryability is unknown. Check the reported error before retrying."
+        )
+    return None
+
+
 # =============================================================================
 # Mod-layer classifier (create_image attempts_trace)
 # =============================================================================
+
 
 # Pixel gen normally takes ≥1.5s. A moderated attempt with image_url that
 # came back faster than this is suspicious — probably a cache hit or CDN

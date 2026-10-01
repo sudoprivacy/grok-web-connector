@@ -3259,9 +3259,10 @@ class GrokClient(ResponseParser):
               if (!b) return {found: false};
               const describe = el => el ? {
                 tag: el.tagName, aria: el.getAttribute('aria-label'),
+                cls: (el.className || '').toString().slice(0, 70),
                 z: getComputedStyle(el).zIndex,
                 text: (el.innerText || '').trim().slice(0, 80)} : null;
-              const mine = el => el === b || b.contains(el) || (el && el.contains(b));
+              const mine = el => el === b || (el && b.contains(el));
               const freePoint = () => {
                 const r = b.getBoundingClientRect();
                 // centre first, then a grid inside the button (partial cover)
@@ -3280,17 +3281,31 @@ class GrokClient(ResponseParser):
               const top = document.elementFromPoint(r0.x + r0.width / 2, r0.y + r0.height / 2);
               const blocker = describe(top);
               // Dismiss ONLY via a close control, never a primary action.
-              const dialog = top && top.closest('[role=dialog],[role=alertdialog]');
-              let dismissed = false;
-              if (dialog) {
-                const closer = [...dialog.querySelectorAll('button')].find(x => {
+              // Grok's modals (e.g. the Sep-2026 "Meet Grok Bot." announcement)
+              // paint a FULL-SCREEN backdrop that is a SIBLING of the dialog, so
+              // closest() from the blocker finds nothing — search the document
+              // for any open dialog too.
+              const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+              const candidates = [top && top.closest('[role=dialog],[role=alertdialog]')]
+                .concat([...document.querySelectorAll(
+                  '[role=dialog],[role=alertdialog]')])
+                .filter(d => d && visible(d));
+              let dismissed = false, dialogText = null;
+              for (const d of candidates) {
+                const closer = [...d.querySelectorAll('button')].find(x => {
                   const al = (x.getAttribute('aria-label') || '').trim().toLowerCase();
                   const tx = (x.innerText || '').trim();
-                  return /close|dismiss|关闭|取消/.test(al) || tx === '×' || tx === '✕' || tx === 'X';
+                  return /close|dismiss|关闭|取消/.test(al) || /^(关闭|取消)$/.test(tx)
+                      || tx === '×' || tx === '✕' || tx === 'X';
                 });
-                if (closer) { closer.click(); dismissed = true; }
+                if (closer) {
+                  dialogText = (d.innerText || '').trim().slice(0, 70);
+                  closer.click();
+                  dismissed = true;
+                  break;
+                }
               }
-              return {found: true, point: null, blocker, dismissed, retry: true};
+              return {found: true, point: null, blocker, dismissed, dialogText, retry: true};
             })())
             """
         )
@@ -3307,7 +3322,7 @@ class GrokClient(ResponseParser):
                          || document.querySelector('button[type="submit"]');
                   if (!b) return {found: false};
                   const r = b.getBoundingClientRect();
-                  const mine = el => el === b || b.contains(el) || (el && el.contains(b));
+                  const mine = el => el === b || (el && b.contains(el));
                   const xs = [0.5, 0.3, 0.7, 0.5, 0.5], ys = [0.5, 0.5, 0.5, 0.3, 0.7];
                   for (let i = 0; i < xs.length; i++) {
                     const x = r.x + r.width * xs[i], y = r.y + r.height * ys[i];
@@ -3323,12 +3338,19 @@ class GrokClient(ResponseParser):
 
         if not result.get("point"):
             blocker = result.get("blocker") or {}
+            dialog_text = result.get("dialogText")
             raise GrokAPIError(
                 "create_image: the 提交/Submit button is covered by another "
-                f"element, so a real mouse click can't reach it: {blocker!r}. "
-                "The connector already tried to dismiss it via its close "
-                "control. Dismiss it once in the UI, or report this element so "
-                "the dismissal can learn it.",
+                f"element, so a real mouse click can't reach it: {blocker!r}"
+                + (f"; open dialog: {dialog_text!r}" if dialog_text else "")
+                + (
+                    ". The connector clicked that dialog's close control and it "
+                    "still covers the button"
+                    if result.get("dismissed")
+                    else ". No dialog with a close control was found to dismiss"
+                )
+                + ". Inspect the blocking element in this browser profile "
+                "before retrying, or report its class and dialog text.",
                 retryable=False,
             )
         if result.get("blocker"):
@@ -6718,6 +6740,72 @@ class GrokClient(ResponseParser):
             "(backgrounded tab lost document focus, or a Grok UI re-mount race)."
         )
 
+    async def _submit_image_and_wait(self, captured_data: dict, *, timeout: float = 30) -> None:
+        """Submit one image batch and wait for new WS jobs or a POST rejection.
+
+        Arm before clicking, including re-submits. Existing jobs cannot satisfy
+        a new batch's wait. HTTP capture stops on exit, including exceptions.
+        """
+        import asyncio
+        import time
+
+        from ._internal import parse_generation_error
+        from .actions.network_monitor import CDPMonitor
+        from .exceptions import GrokQuotaExceededError
+
+        old_jobs = set(captured_data["jobs"])
+        async with CDPMonitor(self._tab, "/app-chat/conversations/", method="POST") as monitor:
+            submit_probe = await self._submit_hit_test()
+            if captured_data.get("submit_ts_ns") is None:
+                captured_data["submit_ts_ns"] = time.perf_counter_ns()
+            deadline = asyncio.get_running_loop().time() + timeout
+            while True:
+                # Explicit server errors win over inferred UI state. Do not
+                # scan model prose for quota wording: only error envelopes.
+                if monitor.body:
+                    error = parse_generation_error(monitor.body)
+                    if error is not None:
+                        raise error
+                if set(captured_data["jobs"]) - old_jobs:
+                    return
+                if monitor.failed_reason:
+                    raise GrokAPIError(
+                        f"create_image: generation request failed at transport: {monitor.failed_reason}",
+                        retryable=True,
+                    )
+                if asyncio.get_running_loop().time() >= deadline:
+                    break
+                # Some accounts still report limits only in a transient UI
+                # alert. Keep this path alongside the server response reader.
+                alert = await self._tab.evaluate(
+                    r"""(() => {
+                      const re = /(weekly|daily|hourly)\s*limit\s*reached|limit reached|reset available|已达上限|次数已用完|额度已用完/i;
+                      for (const e of document.querySelectorAll('[role="alert"],[role="status"],div,span,p')) {
+                        const t = e.innerText || '';
+                        if (t && t.length < 140 && re.test(t)) return t.replace(/\s+/g,' ').slice(0,110);
+                      }
+                      return '';
+                    })()"""
+                )
+                if alert:
+                    raise GrokQuotaExceededError(
+                        f"create_image: Grok reports a generation limit reached. "
+                        f"Stop this account's generation batch until its limit resets. Alert: {alert!r}"
+                    )
+                await asyncio.sleep(0.5)
+
+            typed = await self._classify_submit_block(action="create_image")
+            if typed is not None:
+                raise typed
+            raise GrokAPIError(
+                f"create_image: no new WebSocket generation jobs received within {timeout:g}s "
+                "after submit, and no recognized server error or UI limit was captured. "
+                f"Hit-test at click time: {submit_probe.get('blocker') or 'nothing covering the button'}"
+                f"{' (a dialog was dismissed first)' if submit_probe.get('dismissed') else ''}, "
+                f"clicked at {submit_probe.get('point')}. "
+                "The cause and retryability are unknown; inspect the browser session before retrying."
+            )
+
     async def create_image(
         self,
         params: dict,
@@ -6731,11 +6819,15 @@ class GrokClient(ResponseParser):
         image(s), use the role-explicit methods instead:
           * one source image  -> :meth:`img2img`
           * several composed   -> :meth:`compose`
-        Passing ``images=`` here still works but is deprecated (removed v0.21)
+        Passing ``images=`` here still works but is deprecated
         and emits a DeprecationWarning. See docs/API_v0.20_redesign.md.
 
         Navigates to grok.com/imagine, selects Image mode, enters the prompt,
         and captures generated images via WebSocket. Scrolls for more if needed.
+
+        The result already includes image URLs, success_count and moderated_count;
+        use these to choose outputs without a follow-up status call. Submission
+        checks both WebSocket jobs and explicit server rejection responses.
 
         IMPORTANT: Generated images are temporary! The gallery disappears on refresh.
 
@@ -6759,27 +6851,40 @@ class GrokClient(ResponseParser):
         Reference) is rejected — those are video-only (see create_video).
 
         Failure:
+            * GrokQuotaExceededError (retryable=False): a server response or
+              visible alert reports exhausted credits/limits. Stop the whole
+              account's batch until credits reset or are replenished. Catch
+              this before GrokRateLimitError, which is its parent class.
+            * GrokAPIError (retryable=False): submit is missing or remains
+              covered after closing a dialog. The error describes the blocker;
+              inspect the browser before continuing.
+            * Other explicit server rejections preserve the server message;
+              retryable=None means unknown. A timeout without a server error
+              or UI limit also has unknown retryability; inspect the session.
+            * A captured request transport failure has retryable=True.
+            * GrokRateLimitError (retryable=True): pause the account's workers
+              for a global backoff before retrying; do not retry immediately.
             * MULTIPLE Grok-native refs but the compose token is cold →
               GrokAPIError telling you to run any ``create_video(...)`` once
               this session first, then retry. Grok's compose endpoint needs a
               frontend-signed x-statsig-id that only video gen mints; a single
               'post:<id>' ref composes without warming.
             * 'ref:<id>' in images → rejected; saved References are video-only,
-              use create_video({'images': ['ref:<id>'], ...}).
+              use reference_video({'references': ['<id>'], ...}).
 
         Examples:
             await client.create_image({"prompt": "a cat wearing sunglasses"})
 
             # in-Grok img2img — reuse a hero across new scenes (low-mod)
-            await client.create_image({
-                "images": ["post:<hero_image_id>"],
+            await client.img2img({
+                "source": "post:<hero_image_id>",
                 "prompt": "the same character sitting on a park bench",
             })
 
             # compose TWO Grok images (needs a warmed session — do a
             # create_video first; see Failure above)
-            await client.create_image({
-                "images": ["post:<hero_a>", "post:<hero_b>"],
+            await client.compose({
+                "sources": ["<hero_a>", "<hero_b>"],
                 "prompt": "the two characters standing together in a park",
             })
         """
@@ -6798,7 +6903,7 @@ class GrokClient(ResponseParser):
             import warnings
 
             warnings.warn(
-                "create_image(images=...) is deprecated (removed in v0.21): "
+                "create_image(images=...) is deprecated: "
                 "use img2img({'source': <id>, 'prompt': ...}) for one source "
                 "image, or compose({'sources': [<id>, ...], 'prompt': ...}) to "
                 "combine several. create_image is now txt2img only. "
@@ -6813,9 +6918,10 @@ class GrokClient(ResponseParser):
             raise GrokAPIError(
                 "create_image: 'ref:<id>' (a saved Reference) is video-only — "
                 "Grok consumes saved References only in video gen; use "
-                "create_video({'images': ['ref:<id>'], 'prompt': ...}). To make "
-                "a NEW image FROM a Grok image (in-Grok img2img, low-mod), pass "
-                "the image itself as 'post:<image_id>' instead."
+                "reference_video({'references': ['<id>'], 'prompt': ...}). To make "
+                "a new image from a Grok image, use "
+                "img2img({'source': 'post:<image_id>', 'prompt': ...}).",
+                retryable=False,
             )
 
         # In-Grok img2img: a SINGLE Grok-native reference ('post:<id>' or a
@@ -7359,85 +7465,8 @@ class GrokClient(ResponseParser):
             await self._fill_prompt_robust(prompt)
             await asyncio.sleep(1 * d)
 
-        # Step 4: Click the 提交 submit via real CDP mouse. The button's
-        # handler rejects JS-synthesised PointerEvents (checks
-        # isTrusted / tracks native pointer state) but responds to
-        # Input.dispatchMouseEvent immediately.
-        submit_probe = await self._submit_hit_test()
-
-        # Step 5b: Fail-fast if no WS frames arrive shortly after submit.
-        #
-        # If an overlay (cookie banner, auth modal, etc.) intercepted
-        # the submit click, ProseMirror still has our prompt and the
-        # page title updates — but no jobs will ever come, and the
-        # default timeout (300s) makes a silent bug feel like a hang.
-        # 30s is generous for the first ``json`` frame (normally arrives
-        # in <3s) and short enough to surface the overlay hint quickly.
-        import time as _time_mod
-
-        # Anchor for the submit_to_first_frame_ms telemetry (v0.19.31).
-        # perf_counter_ns is monotonic and unaffected by NTP drift.
-        captured_data["submit_ts_ns"] = _time_mod.perf_counter_ns()
-        wait_first = 30
-        start_first = asyncio.get_event_loop().time()
-        _limit_re = (
-            r"(weekly|daily|hourly)\s*limit\s*reached|limit reached|reset available|"
-            r"已达上限|次数已用完|额度已用完"
-        )
-        while asyncio.get_event_loop().time() - start_first < wait_first:
-            if len(captured_data["jobs"]) > 0:
-                break
-            # Grok's "Weekly limit reached / N resets available" alert is
-            # TRANSIENT (~seconds after submit), so catch it HERE — a
-            # rate-capped-but-SUCCESSFUL submit clears the editor and otherwise
-            # looks like an empty-fill bug 30s later (observed driving a real
-            # account near its weekly cap over the extension transport).
-            alert = await self._tab.evaluate(
-                "((reSrc) => { const re = new RegExp(reSrc, 'i');"
-                " const els = Array.from(document.querySelectorAll("
-                '\'[role="alert"],[role="status"],div,span,p\'));'
-                " for (const e of els) { const t = (e.innerText||'');"
-                "   if (t && t.length < 140 && re.test(t)) return t.replace(/\\s+/g,' ').slice(0,110); }"
-                " return ''; })(" + json_mod.dumps(_limit_re) + ")"
-            )
-            if alert:
-                from .exceptions import GrokQuotaExceededError
-
-                raise GrokQuotaExceededError(
-                    f"create_image: submit fired but Grok reports a generation "
-                    f"limit reached — the account is capped until it resets. "
-                    f"Do not retry until reset. Alert: {alert!r}"
-                )
-            await asyncio.sleep(0.5)
-        if len(captured_data["jobs"]) == 0:
-            # Probe submit-button state first. Reporter pattern (2026-06,
-            # ~3000 generations into a session): Grok's hourly anti-abuse
-            # throttle disables the submit button right around our click
-            # without rendering any banner / dialog / Turnstile. Without
-            # this probe the connector raised a generic "overlay
-            # intercepted" error, which (a) misled users into chasing a
-            # non-existent overlay and (b) didn't trip downstream pools'
-            # ``matches_exception(r, GrokRateLimitError)`` early-exit —
-            # so the pool kept retrying, escalating the hourly throttle
-            # into a multi-hour Turnstile hard-flag. Classify first;
-            # only fall through to the overlay hint when submit is
-            # genuinely still enabled.
-            typed = await self._classify_submit_block(action="create_image")
-            if typed is not None:
-                raise typed
-            raise GrokAPIError(
-                f"create_image: submit click fired but no WebSocket "
-                f"generation frames received within {wait_first}s, "
-                f"AND the submit button is still enabled with no "
-                f"banner/dialog text indicating throttle. Hit-test at click "
-                f"time: {submit_probe.get('blocker') or 'nothing covering the button'}"
-                f"{' (a dialog was dismissed first)' if submit_probe.get('dismissed') else ''}"
-                f", clicked at {submit_probe.get('point')}. So the click DID "
-                f"reach the button — this is not an overlay. Look for a "
-                f"server-side rejection (prompt moderated pre-flight), a "
-                f"WebSocket that never opened, or a Grok-side stall; retrying "
-                f"on a fresh client usually clears the last two."
-            )
+        # Capture POST rejections as well as WS jobs, before clicking submit.
+        await self._submit_image_and_wait(captured_data)
 
         # Step 6: Wait for the initial batch to finish. Batch size is
         # tier-dependent (speed ≈ 6, Image 2.0 'quality'/'v2' ≈ 4), so DON'T
@@ -7493,22 +7522,7 @@ class GrokClient(ResponseParser):
             rect = json_mod.loads(rect_raw) if isinstance(rect_raw, str) else rect_raw
             if not rect or rect.get("disabled"):
                 return False
-            for _ev, _btn, _cc in [
-                ("mouseMoved", cdp.input_.MouseButton.NONE, 0),
-                ("mousePressed", cdp.input_.MouseButton.LEFT, 1),
-                ("mouseReleased", cdp.input_.MouseButton.LEFT, 1),
-            ]:
-                await self._tab.send(
-                    cdp.input_.dispatch_mouse_event(
-                        type_=_ev,
-                        x=float(rect["x"]),
-                        y=float(rect["y"]),
-                        button=_btn,
-                        click_count=_cc,
-                        pointer_type="mouse",
-                    )
-                )
-                await asyncio.sleep(0.05)
+            await self._submit_image_and_wait(captured_data)
             return True
 
         # Step 7: generate more until min_success.

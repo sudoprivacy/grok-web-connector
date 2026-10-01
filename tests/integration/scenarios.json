@@ -459,6 +459,47 @@
           "description": "Run the three camera commands concurrently; both workers should pick up work, and any successful videos are cleaned up after."
         }
       ]
+    },
+    {
+      "name": "backdrop_dismiss_generate_download",
+      "title": "Dismiss a sibling modal and download a real generated image",
+      "workflow": "Cover submit with a sibling backdrop -> create_image -> download returned URL",
+      "user_problem": "Announcements can cover the native submit click and silently prevent generation.",
+      "skip_reason": "Requires a working Grok session and spends image generation credits.",
+      "test_file": "test_image_submission.py",
+      "steps": [
+        {
+          "function": "create_image",
+          "params": {
+            "prompt": "a cat sitting beside a blue ceramic cup",
+            "quality": "speed",
+            "max_scroll": 0
+          },
+          "var_name": "result",
+          "description": "Inject the modal immediately before submit; assert it was dismissed and success_count >= 1."
+        },
+        {
+          "function": "_download_url_to_file",
+          "description": "Download result.image_urls[0] into tmp_path and verify image signature and nonempty content."
+        }
+      ]
+    },
+    {
+      "name": "quota_replay_stops_submit_without_waiting_for_ws",
+      "title": "Stop on a server quota error before waiting for missing image jobs",
+      "workflow": "Load a loopback page -> real click (with/without sibling modal) -> NDJSON error -> stop",
+      "user_problem": "An explicit credits rejection must stop an account batch, including a later submit with existing image jobs.",
+      "skip_reason": "Needs real Chrome; extension cases also require the bridge. No Grok login or generation credits are used.",
+      "test_file": "test_image_submission.py",
+      "steps": [
+        {
+          "function": "_submit_image_and_wait",
+          "description": "CDP and extension; click an SVG descendant and receive the observed quota envelope from a loopback HTTP server. Repeat with a sibling modal covering the button."
+        },
+        {
+          "description": "Assert exactly one POST, no remaining test dialog, GrokQuotaExceededError with retryable=False, and completion before the 30s WS timeout."
+        }
+      ]
     }
   ]
 }

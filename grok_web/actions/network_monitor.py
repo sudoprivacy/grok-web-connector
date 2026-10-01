@@ -5,6 +5,7 @@ a reusable async context manager.
 """
 
 import asyncio
+import base64
 import logging
 
 from ..exceptions import GrokAPIError
@@ -84,9 +85,12 @@ class CDPMonitor:
                     )
                     # CDP returns (body, base64_encoded) tuple
                     if isinstance(body_result, tuple):
-                        body = body_result[0]
+                        body, encoded = body_result
                     else:
                         body = getattr(body_result, "body", str(body_result))
+                        encoded = getattr(body_result, "base64_encoded", False)
+                    if encoded:
+                        body = base64.b64decode(body).decode("utf-8")
                     monitor.body = body
                 except Exception:
                     logger.debug("Failed to get response body for %s", event.request_id)

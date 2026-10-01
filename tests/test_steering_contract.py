@@ -66,6 +66,14 @@ def _opening(method) -> str:
 
 
 class TestDecisionTimeAdvisories:
+    def test_create_image_result_and_account_stop_guidance(self):
+        opening = _opening(GrokClient.create_image)
+        assert "success_count" in opening and "follow-up status call" in opening
+        failure = inspect.getdoc(GrokClient.create_image).split("Failure:")[1]
+        assert "GrokQuotaExceededError (retryable=False)" in failure
+        assert "Stop the whole" in failure and "account's batch" in failure
+        assert "retryable=None means unknown" in failure
+
     @pytest.mark.parametrize("name", ["animate", "extend_video", "create_video", "reference_video"])
     def test_generation_methods_point_at_moderation_kind(self, name):
         assert "moderation_kind" in _opening(getattr(GrokClient, name))
@@ -255,6 +263,76 @@ class TestVideoOptionsReachEveryPath:
         assert out["dismissed"] is True and out["point"] == {"x": 10, "y": 20}
         assert len(sent) == 3
 
+    def test_submit_hit_test_dismisses_a_backdrop_modal(self):
+        """v0.21.9: Grok's announcement modals ("Meet Grok Bot.") paint a
+        full-screen backdrop that is a SIBLING of the dialog, so closest() from
+        the blocker finds nothing — the dialog is searched for document-wide."""
+        sent: list = []
+
+        class _Tab:
+            def __init__(self):
+                self.calls = 0
+
+            async def evaluate(self, js, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return json.dumps(
+                        {
+                            "found": True,
+                            "point": None,
+                            "blocker": {
+                                "tag": "DIV",
+                                "cls": "fixed inset-0 bg-overlay backdrop-blur-[2px]",
+                                "z": "auto",
+                                "text": "",
+                            },
+                            "dismissed": True,
+                            "dialogText": "关闭 Meet Grok Bot.",
+                            "retry": True,
+                        }
+                    )
+                return json.dumps({"found": True, "point": {"x": 1261, "y": 324}})
+
+            async def send(self, cmd):
+                sent.append(cmd)
+
+        c = GrokClient.__new__(GrokClient)
+        c._tab = _Tab()
+        c._ui_delay = 0
+        out = asyncio.run(c._submit_hit_test())
+        assert out["dismissed"] is True
+        assert "Meet Grok Bot" in out["dialogText"]
+        assert out["point"] == {"x": 1261, "y": 324}
+        assert len(sent) == 3
+
+    def test_submit_hit_test_error_names_the_class_and_dialog(self):
+        """The reporter's error said only {'tag': 'DIV', 'z': 'auto', 'text': ''}
+        — useless. Class and dialog text make it actionable."""
+
+        class _Tab:
+            async def evaluate(self, js, **kwargs):
+                return json.dumps(
+                    {
+                        "found": True,
+                        "point": None,
+                        "blocker": {"tag": "DIV", "cls": "fixed inset-0 bg-overlay", "text": ""},
+                        "dismissed": False,
+                        "dialogText": None,
+                        "retry": True,
+                    }
+                )
+
+            async def send(self, cmd):  # pragma: no cover
+                raise AssertionError("must not click while covered")
+
+        c = GrokClient.__new__(GrokClient)
+        c._tab = _Tab()
+        c._ui_delay = 0
+        with pytest.raises(GrokAPIError, match="fixed inset-0") as exc:
+            asyncio.run(c._submit_hit_test())
+        assert "No dialog with a close control" in str(exc.value)
+        assert exc.value.retryable is False
+
     def test_submit_hit_test_raises_naming_the_blocker(self):
         """Still covered after dismissal → fail immediately with the element,
         instead of hanging 30s on a guess."""
@@ -300,7 +378,7 @@ class TestVideoOptionsReachEveryPath:
         OneTrust kill — misleading, since these popups appear mid-session."""
         import inspect
 
-        src = inspect.getsource(GrokClient.create_image)
+        src = inspect.getsource(GrokClient._submit_image_and_wait)
         # NB: assert on a phrase that lives in ONE literal — the message is
         # built from adjacent f-strings, so longer phrases span line breaks.
         assert "Hit-test at click" in src

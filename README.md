@@ -73,14 +73,22 @@ elif result.moderation_kind == "standard":
 Every exception subclasses `GrokError` and carries `retryable` (`True` / `False` / `None` = unknown). Branch on it, not on the message:
 
 ```python
-from grok_web.exceptions import GrokError
+from grok_web.exceptions import GrokError, GrokAuthError, GrokQuotaExceededError
 
 try:
     result = await client.animate({"frame": f"post:{pid}", "prompt": "slow zoom"})
+except (GrokQuotaExceededError, GrokAuthError):
+    raise  # stop the account's batch; restore credits or authentication first
 except GrokError as e:
     if e.retryable is False:
         ...  # change the input or stop: the same call won't succeed
 ```
+
+`create_image` also detects exhausted media credits in the server's generation
+response, including when no quota banner appears. Catch `GrokQuotaExceededError`
+before its parent `GrokRateLimitError`; quota exhaustion stops the account's batch,
+while a transient rate limit requires a global backoff. `retryable=None` means
+the cause is unknown and needs inspection before another attempt.
 
 ## Auth
 
