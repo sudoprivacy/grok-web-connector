@@ -6858,6 +6858,9 @@ class GrokClient(ResponseParser):
             * GrokAPIError (retryable=False): submit is missing or remains
               covered after closing a dialog. The error describes the blocker;
               inspect the browser before continuing.
+            * Image mode fails its readback check: GrokAPIError
+              (retryable=False), before a prompt is submitted. Inspect the
+              mode control; the library does not submit in Video mode.
             * Other explicit server rejections preserve the server message;
               retryable=None means unknown. A timeout without a server error
               or UI limit also has unknown retryability; inspect the session.
@@ -7140,40 +7143,18 @@ class GrokClient(ResponseParser):
 
         await enable_focus_emulation(self._tab)
 
-        # Step 1: Make sure 图片 text-toggle is active. On fresh /imagine
-        # loads this is the default, but if the Chrome was reused from
-        # a 视频 generation the toggle may still be on 视频 — in which case
-        # a txt2img submit silently generates a VIDEO instead.
-        # 2026-07 UI: the mode segmented-control is [role="radio"] and its
-        # label moved to aria-label (inactive radios are icon-only, empty
-        # textContent). The old `innerText==='图片' && !aria-label` selector
-        # matched nothing → silent no-op → stuck in 视频. Match the radio by
-        # aria-label OR text, and skip the click if it's already active.
-        await self._tab.evaluate(
-            r"""
-            (() => {
-                const cands = Array.from(
-                    document.querySelectorAll('[role="radio"], button')
-                );
-                const b = cands.find(x =>
-                    (x.getAttribute('aria-label')||'').trim() === '图片'
-                    || (x.innerText||'').trim() === '图片');
-                if (!b) return 'no-toggle';
-                if (b.getAttribute('aria-checked') === 'true') return 'already';
-                const r = b.getBoundingClientRect();
-                const x = r.x + r.width/2, y = r.y + r.height/2;
-                const o = {bubbles:true, cancelable:true, clientX:x, clientY:y,
-                           pointerType:'mouse', button:0, pointerId:1, isPrimary:true};
-                b.dispatchEvent(new PointerEvent('pointerdown', o));
-                b.dispatchEvent(new MouseEvent('mousedown', o));
-                b.dispatchEvent(new PointerEvent('pointerup', o));
-                b.dispatchEvent(new MouseEvent('mouseup', o));
-                b.dispatchEvent(new MouseEvent('click', o));
-                return 'clicked';
-            })()
-            """
-        )
-        await asyncio.sleep(0.5 * d)
+        # The mode is sticky. Use the shared bilingual selector: a zh-only
+        # click silently left English profiles in Video mode and submitted
+        # a video while this method waited for image WebSocket jobs.
+        from .actions.imagine_input import set_mode
+
+        active_mode = await set_mode(self._tab, "image", delay=d)
+        if active_mode != "图片":
+            raise GrokAPIError(
+                "create_image: Image mode did not become active; no prompt was submitted. "
+                "Inspect the composer's mode control before retrying.",
+                retryable=False,
+            )
 
         # Step 1b: Select the speed/quality tier (new in 2026-04). Default is
         # 'speed'; Grok's UI persists the last choice, so we always explicitly

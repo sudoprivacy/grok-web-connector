@@ -462,9 +462,9 @@
     },
     {
       "name": "backdrop_dismiss_generate_download",
-      "title": "Dismiss a sibling modal and download a real generated image",
-      "workflow": "Cover submit with a sibling backdrop -> create_image -> download returned URL",
-      "user_problem": "Announcements can cover the native submit click and silently prevent generation.",
+      "title": "Switch from sticky Video mode, dismiss a sibling modal and download a generated image",
+      "workflow": "Select Video -> create_image switches to Image -> dismiss sibling backdrop -> generate -> download -> restore mode",
+      "user_problem": "Sticky English Video mode must not make create_image generate a video, and announcements must not swallow submit clicks.",
       "skip_reason": "Requires a working Grok session and spends image generation credits.",
       "test_file": "test_image_submission.py",
       "steps": [
@@ -476,7 +476,7 @@
             "max_scroll": 0
           },
           "var_name": "result",
-          "description": "Inject the modal immediately before submit; assert it was dismissed and success_count >= 1."
+          "description": "Start in Video mode. Assert Image mode is active before submit, inject the modal, verify dismissal and success_count >= 1. Restore the original mode."
         },
         {
           "function": "_download_url_to_file",

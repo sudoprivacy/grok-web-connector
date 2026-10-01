@@ -46,26 +46,39 @@ async def image_client():
 
 
 async def test_backdrop_dismiss_generate_download(image_client, monkeypatch, tmp_path):
-    """Sibling modal blocks submit -> close -> real generation -> readable file."""
+    """Sticky Video mode -> Image -> close sibling modal -> generate -> download."""
+    from grok_web.actions.imagine_input import get_current_mode, set_mode
+
     client = image_client
+    original_mode = await get_current_mode(client._tab)
+    await set_mode(client._tab, "video")
+    assert await get_current_mode(client._tab) == "视频"
     original_submit = client._submit_hit_test
     probes = []
 
     async def submit_with_modal():
+        assert await get_current_mode(client._tab) == "图片", "must select Image before submit"
         await client._tab.evaluate(SIBLING_MODAL_JS)
         probe = await original_submit()
         probes.append(probe)
         return probe
 
     monkeypatch.setattr(client, "_submit_hit_test", submit_with_modal)
-    result = await client.create_image(
-        {"prompt": "a cat sitting beside a blue ceramic cup", "quality": "speed", "max_scroll": 0}
-    )
+    try:
+        result = await client.create_image(
+            {
+                "prompt": "a cat sitting beside a blue ceramic cup",
+                "quality": "speed",
+                "max_scroll": 0,
+            }
+        )
+    finally:
+        if original_mode:
+            await client._tab.get("https://grok.com/imagine")
+            assert await client._wait_for_selector('[role="radio"]', timeout=30)
+            await set_mode(client._tab, original_mode)
     assert probes and probes[0]["dismissed"] is True
     assert probes[0]["blocker"]["cls"] == "connector-test-backdrop"
-    assert not await client._tab.evaluate(
-        "Boolean(document.getElementById('connector-test-modal'))"
-    )
     assert result.success_count >= 1, result.model_dump()
     output = tmp_path / "generated-image.jpg"
     assert await client._download_url_to_file(result.image_urls[0], output)
